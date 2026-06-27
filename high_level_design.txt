@@ -1,0 +1,690 @@
+# URL Shortener Service — High-Level Design
+
+## 1. System Architecture Overview
+
+### 1.1 Architecture Style
+
+**Layered Monolith** with clean separation of concerns, designed for future decomposition.
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                        API Gateway Layer                        │
+│  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌───────────────────┐  │
+│  │ Auth     │ │ Rate     │ │ Request  │ │ Correlation ID    │  │
+│  │ Middleware│ │ Limiter  │ │ Validator│ │ Middleware         │  │
+│  └──────────┘ └──────────┘ └──────────┘ └───────────────────┘  │
+├─────────────────────────────────────────────────────────────────┤
+│                        Router Layer                             │
+│  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────────────┐  │
+│  │ Auth     │ │ URL      │ │ Redirect │ │ Health            │  │
+│  │ Router   │ │ Router   │ │ Router   │ │ Router            │  │
+│  └──────────┘ └──────────┘ └──────────┘ └──────────────────┘  │
+├─────────────────────────────────────────────────────────────────┤
+│                       Service Layer                             │
+│  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────────────┐  │
+│  │ Auth     │ │ URL      │ │ Redirect │ │ Health            │  │
+│  │ Service  │ │ Service  │ │ Service  │ │ Service           │  │
+│  └──────────┘ └──────────┘ └──────────┘ └──────────────────┘  │
+│                  │              │                                │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────────────┐  │
+│  │ ShortCode    │  │ URL          │  │ Cache                │  │
+│  │ Generator    │  │ Validator    │  │ Manager              │  │
+│  └──────────────┘  └──────────────┘  └──────────────────────┘  │
+├─────────────────────────────────────────────────────────────────┤
+│                     Repository Layer                            │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────────────┐  │
+│  │ User         │  │ URL          │  │ Token                │  │
+│  │ Repository   │  │ Repository   │  │ Repository           │  │
+│  └──────────────┘  └──────────────┘  └──────────────────────┘  │
+├─────────────────────────────────────────────────────────────────┤
+│                       Data Layer                                │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────────────┐  │
+│  │ PostgreSQL   │  │    Redis     │  │ MongoDB (Brownfield) │  │
+│  │  (Primary)   │  │   (Cache)    │  │   (Analytics)        │  │
+│  └──────────────┘  └──────────────┘  └──────────────────────┘  │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+### 1.2 Key Architectural Principles
+
+| Principle | Application |
+|-----------|------------|
+| **Separation of Concerns** | Each layer has a single responsibility; routers don't contain business logic |
+| **Dependency Injection** | Services receive repositories via FastAPI's dependency injection system |
+| **Repository Pattern** | All data access goes through repositories; services never touch DB directly |
+| **Async-First** | All I/O operations are async (database, cache, HTTP) for high concurrency |
+| **Fail-Fast** | Input validation at the API boundary; fail before reaching business logic |
+| **Configuration as Code** | Pydantic Settings for type-safe, environment-driven configuration |
+
+---
+
+## 2. Component Design
+
+### 2.1 Auth Component
+
+**Responsibility**: User registration, login, JWT token management
+
+```
+┌─────────────────────────────────────────────┐
+│              Auth Component                  │
+│                                              │
+│  POST /api/auth/register                     │
+│    → Validate email/password                 │
+│    → Hash password (bcrypt)                  │
+│    → Store user in PostgreSQL                │
+│    → Return user_id                          │
+│                                              │
+│  POST /api/auth/login                        │
+│    → Validate credentials                    │
+│    → Generate access token (15 min TTL)      │
+│    → Generate refresh token (7 day TTL)      │
+│    → Store refresh token in PostgreSQL       │
+│    → Return both tokens                      │
+│                                              │
+│  POST /api/auth/refresh                      │
+│    → Validate refresh token                  │
+│    → Rotate: issue new access + refresh      │
+│    → Invalidate old refresh token            │
+│    → Return new token pair                   │
+│                                              │
+│  JWT Middleware (dependency)                  │
+│    → Extract Bearer token from header        │
+│    → Validate signature + expiration         │
+│    → Inject current_user into request        │
+└─────────────────────────────────────────────┘
+```
+
+**JWT Token Structure**:
+```json
+{
+  "sub": "user_uuid",
+  "email": "user@example.com",
+  "exp": 1700000000,
+  "iat": 1699999100,
+  "type": "access"
+}
+```
+
+**Security Decisions**:
+- Access tokens: **15 minutes** TTL (short-lived, stateless)
+- Refresh tokens: **7 days** TTL (stored in DB for revocation)
+- Refresh rotation: Old refresh token invalidated on use (prevents replay)
+- Password hashing: **bcrypt** with work factor 12
+
+---
+
+### 2.2 URL Component
+
+**Responsibility**: Create, read, delete short URLs
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│                      URL Component                               │
+│                                                                   │
+│  POST /api/shorten                                                │
+│    → Authenticate user (JWT)                                      │
+│    → Validate long URL (format + optional reachability check)     │
+│    → Check for duplicate (same user + same URL → return existing) │
+│    → Generate short code (hybrid strategy)                        │
+│    → Store URL mapping in PostgreSQL                              │
+│    → Cache mapping in Redis                                       │
+│    → Return short URL                                             │
+│                                                                   │
+│  GET /api/urls/{shortCode}                                        │
+│    → Authenticate user (JWT)                                      │
+│    → Fetch URL metadata from PostgreSQL                           │
+│    → Verify ownership                                             │
+│    → Return metadata                                              │
+│                                                                   │
+│  GET /api/urls                                                    │
+│    → Authenticate user (JWT)                                      │
+│    → Fetch paginated list from PostgreSQL                         │
+│    → Return paginated response                                    │
+│                                                                   │
+│  DELETE /api/urls/{shortCode}                                     │
+│    → Authenticate user (JWT)                                      │
+│    → Verify ownership                                             │
+│    → Soft-delete (set is_active=false, deleted_at=now)            │
+│    → Invalidate Redis cache                                       │
+│    → Return 204 No Content                                        │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+### 2.3 Redirect Component
+
+**Responsibility**: The **hot path** — resolve short codes to original URLs with minimal latency
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│                    Redirect Component                             │
+│                                                                   │
+│  GET /{shortCode}                                                 │
+│    → Check Redis cache first (p99 < 1ms)                          │
+│    → Cache miss: query PostgreSQL                                 │
+│    → Check if URL is active and not expired                       │
+│    → If expired: return 410 Gone                                  │
+│    → If not found: return 404 Not Found                           │
+│    → Cache result in Redis (TTL: 1 hour)                          │
+│    → Increment click_count (async, fire-and-forget)               │
+│    → Return 302 redirect                                          │
+│                                                                   │
+│  Performance Target: p99 < 50ms                                   │
+│  No authentication required                                       │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+**Design Decision — 302 vs 301**:
+- Using **302 (Temporary Redirect)** by default
+- 301 is cached by browsers, preventing future analytics tracking
+- Can be configured per-URL if permanent redirect is desired
+
+---
+
+### 2.4 Rate Limiter Component
+
+**Responsibility**: Protect against abuse using Redis-backed sliding window
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│                   Rate Limiter Component                          │
+│                                                                   │
+│  Algorithm: Sliding Window Counter (Redis)                        │
+│                                                                   │
+│  Limits:                                                          │
+│  ┌────────────────────┬──────────────────────┬──────────────────┐ │
+│  │ Endpoint           │ Authenticated        │ Anonymous         │ │
+│  ├────────────────────┼──────────────────────┼──────────────────┤ │
+│  │ POST /api/shorten  │ 100 req/min          │ N/A (auth req'd) │ │
+│  │ GET /{shortCode}   │ 1000 req/min         │ 500 req/min      │ │
+│  │ POST /api/auth/*   │ 10 req/min           │ 10 req/min       │ │
+│  │ GET /api/urls/*    │ 60 req/min           │ N/A (auth req'd) │ │
+│  └────────────────────┴──────────────────────┴──────────────────┘ │
+│                                                                   │
+│  Response on limit exceeded: 429 Too Many Requests                │
+│  Headers: X-RateLimit-Limit, X-RateLimit-Remaining,               │
+│           X-RateLimit-Reset                                       │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+### 2.5 Cache Manager Component
+
+**Responsibility**: Redis-based caching for redirect lookups
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│                    Cache Manager Component                        │
+│                                                                   │
+│  Cache Strategy: Cache-Aside (Lazy Loading)                       │
+│                                                                   │
+│  Key Schema:                                                      │
+│    url:{shortCode}     → JSON { original_url, expires_at }        │
+│    rate:{user_id}:{ep} → Counter (sliding window)                 │
+│    rate:{ip}:{ep}      → Counter (sliding window)                 │
+│                                                                   │
+│  TTL Policy:                                                      │
+│    URL cache entries:  1 hour (or until URL TTL, whichever less)  │
+│    Rate limit windows: Matches the window duration                │
+│                                                                   │
+│  Invalidation:                                                    │
+│    On URL delete  → Remove url:{shortCode}                        │
+│    On URL update  → Remove url:{shortCode}                        │
+│                                                                   │
+│  Failure Mode:                                                    │
+│    Redis unavailable → Fall through to PostgreSQL (degraded)      │
+│    Never block redirects due to cache failure                     │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+### 2.6 Health Component
+
+**Responsibility**: Service health monitoring and readiness checks
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│                    Health Component                                │
+│                                                                   │
+│  GET /health                                                      │
+│    → Check PostgreSQL connectivity (SELECT 1)                     │
+│    → Check Redis connectivity (PING)                              │
+│    → Report uptime                                                │
+│    → Return aggregate status                                      │
+│                                                                   │
+│  Response:                                                        │
+│  {                                                                │
+│    "status": "healthy" | "degraded" | "unhealthy",                │
+│    "uptime_seconds": 12345,                                       │
+│    "checks": {                                                    │
+│      "postgresql": { "status": "up", "latency_ms": 2 },          │
+│      "redis":      { "status": "up", "latency_ms": 1 }           │
+│    },                                                             │
+│    "version": "1.0.0"                                             │
+│  }                                                                │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+### 2.7 Configuration Component
+
+**Responsibility**: Centralized, type-safe configuration management
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│                  Configuration Component                          │
+│                                                                   │
+│  Uses: Pydantic BaseSettings with env file support                │
+│                                                                   │
+│  Config Groups:                                                   │
+│  ┌──────────────────────────────────────────────────────────┐     │
+│  │ AppConfig:     app_name, version, debug, base_url       │     │
+│  │ DBConfig:      postgres_url, pool_size, max_overflow    │     │
+│  │ RedisConfig:   redis_url, ttl_seconds                   │     │
+│  │ AuthConfig:    jwt_secret, access_ttl, refresh_ttl,     │     │
+│  │                bcrypt_rounds                             │     │
+│  │ RateLimitConfig: limits per endpoint                    │     │
+│  │ URLConfig:     code_length, max_custom_alias_length,    │     │
+│  │                allowed_schemes, validate_reachability   │     │
+│  └──────────────────────────────────────────────────────────┘     │
+│                                                                   │
+│  All secrets from environment variables, never hardcoded          │
+│  .env file for local development (in .gitignore)                  │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 3. Data Flow Diagrams
+
+### 3.1 URL Creation Flow
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant M as Middleware
+    participant R as URL Router
+    participant S as URL Service
+    participant G as ShortCode Generator
+    participant DB as PostgreSQL
+    participant Ca as Redis Cache
+
+    C->>M: POST /api/shorten {url, custom_alias?, expires_in?}
+    M->>M: Validate JWT token
+    M->>M: Check rate limit (Redis)
+    M->>R: Forward authenticated request
+    R->>R: Validate request body (Pydantic)
+    R->>S: create_short_url(url, user_id, options)
+    S->>S: Validate URL format & scheme
+    S->>DB: Check duplicate (user_id + original_url)
+    alt Duplicate found
+        S-->>R: Return existing short URL
+    else New URL
+        alt Custom alias provided
+            S->>DB: Check alias uniqueness
+            S->>S: Validate alias format
+        else Auto-generate
+            S->>G: generate_short_code()
+            G->>DB: Get next sequence value
+            G->>G: Base62 encode + shuffle
+            G-->>S: Return short_code
+        end
+        S->>DB: INSERT url mapping
+        S->>Ca: SET url:{code} → original_url
+        S-->>R: Return short URL response
+    end
+    R-->>C: 201 Created {short_url, short_code, ...}
+```
+
+### 3.2 Redirect Flow (Hot Path)
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant M as Middleware
+    participant R as Redirect Router
+    participant S as Redirect Service
+    participant Ca as Redis Cache
+    participant DB as PostgreSQL
+
+    C->>M: GET /{shortCode}
+    M->>M: Check rate limit (Redis)
+    M->>R: Forward request
+    R->>S: resolve_redirect(shortCode)
+    S->>Ca: GET url:{shortCode}
+    alt Cache hit
+        Ca-->>S: Return {original_url, expires_at}
+    else Cache miss
+        S->>DB: SELECT original_url WHERE short_code = ?
+        DB-->>S: Return URL record
+        S->>Ca: SET url:{shortCode} (TTL: 1hr)
+    end
+    S->>S: Check expiration
+    alt Expired
+        S-->>R: 410 Gone
+    else Active
+        S-->>S: Increment click_count (async)
+        S-->>R: Return original_url
+    end
+    R-->>C: 302 Redirect (Location: original_url)
+```
+
+---
+
+## 4. Data Model (PostgreSQL)
+
+### 4.1 Entity-Relationship Diagram
+
+```mermaid
+erDiagram
+    USERS ||--o{ URLS : creates
+    USERS ||--o{ REFRESH_TOKENS : has
+
+    USERS {
+        uuid id PK
+        string email UK
+        string password_hash
+        boolean is_active
+        timestamp created_at
+        timestamp updated_at
+    }
+
+    URLS {
+        uuid id PK
+        string short_code UK
+        text original_url
+        uuid user_id FK
+        boolean is_custom_alias
+        boolean is_active
+        bigint click_count
+        timestamp expires_at
+        timestamp created_at
+        timestamp updated_at
+        timestamp deleted_at
+    }
+
+    REFRESH_TOKENS {
+        uuid id PK
+        uuid user_id FK
+        string token_hash UK
+        boolean is_revoked
+        timestamp expires_at
+        timestamp created_at
+    }
+```
+
+### 4.2 Index Strategy
+
+| Table | Index | Type | Purpose |
+|-------|-------|------|---------|
+| `urls` | `ix_urls_short_code` | UNIQUE B-tree | Primary lookup for redirect (hot path) |
+| `urls` | `ix_urls_user_id` | B-tree | List URLs by user |
+| `urls` | `ix_urls_original_url_user_id` | B-tree (composite) | Duplicate detection |
+| `urls` | `ix_urls_expires_at` | B-tree (partial, WHERE is_active=true) | Expiration cleanup |
+| `users` | `ix_users_email` | UNIQUE B-tree | Login lookup |
+| `refresh_tokens` | `ix_refresh_tokens_token_hash` | UNIQUE B-tree | Token validation |
+| `refresh_tokens` | `ix_refresh_tokens_user_id` | B-tree | Revoke all tokens for user |
+
+---
+
+## 5. Short Code Generation — Hybrid Strategy
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│               Hybrid Short Code Generator                     │
+│                                                               │
+│  Step 1: Get next value from PostgreSQL SEQUENCE               │
+│          sequence_val = nextval('short_code_seq')              │
+│                                                               │
+│  Step 2: Base62 encode the sequence value                      │
+│          charset = 0-9, a-z, A-Z (62 chars)                   │
+│          raw_code = base62_encode(sequence_val)                │
+│          Example: 1000000 → "4c92"                            │
+│                                                               │
+│  Step 3: Pad to minimum length (7 chars)                       │
+│          padded = raw_code.zfill(7)  (with '0' padding)        │
+│                                                               │
+│  Step 4: Fisher-Yates shuffle with deterministic seed          │
+│          seed = HMAC(sequence_val, server_secret)              │
+│          shuffled = shuffle(padded, seed)                      │
+│          Example: "004c92" → "c920a4"                         │
+│                                                               │
+│  Properties:                                                   │
+│    ✓ Guaranteed unique (backed by DB sequence)                 │
+│    ✓ Non-predictable (shuffled with secret)                   │
+│    ✓ Reversible (can unshuffle to get sequence val)            │
+│    ✓ No collision checking needed                              │
+│    ✓ 62^7 ≈ 3.5 trillion possible codes                      │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 6. Error Handling Strategy
+
+### 6.1 Error Response Format
+
+```json
+{
+  "error": {
+    "code": "URL_NOT_FOUND",
+    "message": "The requested short URL does not exist.",
+    "details": {},
+    "request_id": "req_abc123"
+  }
+}
+```
+
+### 6.2 Error Taxonomy
+
+| HTTP Status | Error Code | When |
+|-------------|-----------|------|
+| 400 | `INVALID_URL` | Malformed or disallowed URL scheme |
+| 400 | `INVALID_ALIAS` | Custom alias fails validation |
+| 401 | `UNAUTHORIZED` | Missing or invalid JWT |
+| 401 | `TOKEN_EXPIRED` | JWT has expired |
+| 403 | `FORBIDDEN` | User doesn't own the resource |
+| 404 | `URL_NOT_FOUND` | Short code doesn't exist |
+| 409 | `ALIAS_TAKEN` | Custom alias already in use |
+| 409 | `EMAIL_TAKEN` | Registration with existing email |
+| 410 | `URL_EXPIRED` | Short URL has expired |
+| 429 | `RATE_LIMITED` | Rate limit exceeded |
+| 500 | `INTERNAL_ERROR` | Unexpected server error |
+
+---
+
+## 7. Project Structure
+
+```
+url-shortener/
+├── docker-compose.yml              # PostgreSQL + Redis + App
+├── Dockerfile                      # Multi-stage Python build
+├── pyproject.toml                  # Dependencies & project config
+├── alembic.ini                     # Alembic configuration
+├── .env.example                    # Environment template
+├── README.md                       # Setup & usage instructions
+│
+├── alembic/                        # Database migrations
+│   ├── env.py
+│   └── versions/
+│       └── 001_initial_schema.py
+│
+├── app/
+│   ├── __init__.py
+│   ├── main.py                     # FastAPI app factory
+│   ├── config.py                   # Pydantic Settings
+│   │
+│   ├── core/                       # Cross-cutting concerns
+│   │   ├── __init__.py
+│   │   ├── database.py             # SQLAlchemy async engine & session
+│   │   ├── redis.py                # Redis connection manager
+│   │   ├── security.py             # JWT utils, password hashing
+│   │   ├── exceptions.py           # Custom exception classes
+│   │   └── middleware.py           # Correlation ID, error handler
+│   │
+│   ├── models/                     # SQLAlchemy ORM models
+│   │   ├── __init__.py
+│   │   ├── user.py                 # User model
+│   │   ├── url.py                  # URL model
+│   │   └── token.py                # RefreshToken model
+│   │
+│   ├── schemas/                    # Pydantic request/response schemas
+│   │   ├── __init__.py
+│   │   ├── auth.py                 # Register, Login, Token schemas
+│   │   ├── url.py                  # CreateURL, URLResponse schemas
+│   │   └── common.py               # Pagination, Error schemas
+│   │
+│   ├── repositories/              # Data access layer
+│   │   ├── __init__.py
+│   │   ├── user_repository.py
+│   │   ├── url_repository.py
+│   │   └── token_repository.py
+│   │
+│   ├── services/                   # Business logic layer
+│   │   ├── __init__.py
+│   │   ├── auth_service.py
+│   │   ├── url_service.py
+│   │   ├── redirect_service.py
+│   │   ├── shortcode_generator.py
+│   │   ├── url_validator.py
+│   │   └── cache_manager.py
+│   │
+│   ├── api/                        # Route definitions
+│   │   ├── __init__.py
+│   │   ├── deps.py                 # Shared dependencies (get_db, get_current_user)
+│   │   ├── auth_router.py
+│   │   ├── url_router.py
+│   │   ├── redirect_router.py
+│   │   └── health_router.py
+│   │
+│   └── utils/                      # Shared utilities
+│       ├── __init__.py
+│       └── base62.py               # Base62 encoding/decoding
+│
+└── tests/
+    ├── __init__.py
+    ├── conftest.py                 # Fixtures: test DB, test client, auth helpers
+    │
+    ├── unit/                       # Unit tests (mocked dependencies)
+    │   ├── __init__.py
+    │   ├── test_shortcode_generator.py
+    │   ├── test_url_validator.py
+    │   ├── test_auth_service.py
+    │   ├── test_url_service.py
+    │   └── test_base62.py
+    │
+    └── integration/                # Integration tests (real DB)
+        ├── __init__.py
+        ├── test_auth_api.py
+        ├── test_url_api.py
+        ├── test_redirect_api.py
+        └── test_health_api.py
+```
+
+---
+
+## 8. Infrastructure (Docker Compose)
+
+```yaml
+# Conceptual docker-compose.yml
+services:
+  app:
+    build: .
+    ports: ["8000:8000"]
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://user:pass@postgres:5432/urlshortener
+      - REDIS_URL=redis://redis:6379/0
+      - JWT_SECRET=<generated-secret>
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  postgres:
+    image: postgres:16-alpine
+    volumes: [postgres_data:/var/lib/postgresql/data]
+    environment:
+      POSTGRES_DB: urlshortener
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: pass
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U user -d urlshortener"]
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+
+  # Brownfield addition:
+  # mongodb:
+  #   image: mongo:7
+  #   volumes: [mongo_data:/data/db]
+```
+
+---
+
+## 9. Architecture Decision Records (ADRs)
+
+### ADR-1: Layered Monolith over Microservices
+- **Decision**: Single deployable unit with clean internal layering
+- **Rationale**: For a prototype, microservices add operational complexity without proportional benefit. The clean layer separation makes future decomposition straightforward.
+- **Trade-off**: Couples all components into one process; acceptable at prototype scale.
+
+### ADR-2: 302 over 301 Redirects
+- **Decision**: Use 302 (temporary) redirects by default
+- **Rationale**: 301 redirects are cached by browsers indefinitely, making analytics tracking impossible for repeat visitors. 302 ensures every click is trackable.
+- **Trade-off**: Slightly higher server load (every click hits our service), but essential for analytics.
+
+### ADR-3: Hybrid Short Code Generation
+- **Decision**: Counter-based with Base62 encoding and deterministic shuffle
+- **Rationale**: Guarantees uniqueness without collision checking (O(1) generation), while shuffle prevents sequential predictability.
+- **Trade-off**: Requires a PostgreSQL sequence (single point of generation); acceptable since URL creation is not the hot path.
+
+### ADR-4: Repository Pattern
+- **Decision**: All database access through repository classes
+- **Rationale**: Isolates data access logic, enables easy testing with mocked repositories, and allows swapping storage backends without touching business logic.
+- **Trade-off**: Additional abstraction layer; justified by testability benefits.
+
+### ADR-5: Async Everything
+- **Decision**: Full async stack (asyncpg, aioredis, async SQLAlchemy)
+- **Rationale**: FastAPI is async-native; mixing sync/async creates thread pool overhead. Full async maximizes throughput for I/O-bound workloads (which this service is).
+- **Trade-off**: Slightly more complex debugging; excellent library support mitigates this.
+
+### ADR-6: Soft Delete over Hard Delete
+- **Decision**: URLs are soft-deleted (is_active=false, deleted_at timestamp)
+- **Rationale**: Prevents short code reuse (which would break existing links), enables audit trail, and allows future "undelete" functionality.
+- **Trade-off**: Requires filtering on queries; handled by repository layer.
+
+---
+
+## 10. Security Considerations
+
+| Threat | Mitigation |
+|--------|-----------|
+| **SQL Injection** | SQLAlchemy parameterized queries (never raw SQL) |
+| **XSS via URLs** | URL scheme validation (only http/https allowed) |
+| **SSRF** | Optional reachability check uses allowlist of schemes; no private IP resolution |
+| **Brute Force (Auth)** | Rate limiting on auth endpoints (10 req/min) |
+| **Token Theft** | Short-lived access tokens (15 min); refresh rotation |
+| **Enumeration** | Non-sequential short codes prevent URL enumeration |
+| **Malicious URLs** | Basic pattern matching against known phishing patterns |
+| **Open Redirect** | Short codes are randomly generated, not user-injectable paths |
+
+---
+
+## 11. Review Questions
+
+> [!IMPORTANT]
+> Please review this High-Level Design and confirm before we proceed to Low-Level Design.
+
+### Items to confirm:
+1. **Architecture style** — Is the layered monolith approach acceptable, or do you prefer a different structure?
+2. **Project structure** — Does the directory layout make sense for the scale of this project?
+3. **JWT token lifetimes** — 15 min access / 7 day refresh — acceptable?
+4. **Rate limit values** — Are the proposed limits reasonable?
+5. **302 redirect default** — Agreed on temporary redirect for analytics compatibility?
+6. **Soft delete strategy** — Confirmed for URL deletion?
+7. **Any missing components** — Anything you'd like added to the greenfield scope?

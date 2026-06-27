@@ -1,0 +1,84 @@
+version: "3.9"
+
+services:
+  app:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+# [TRACE: EDITED] Added MONGO_URL to the app environment variables to connect it to the mongodb service container.
+      DATABASE_URL: "postgresql+asyncpg://urlshortener:urlshortener@postgres:5432/urlshortener"
+      REDIS_URL: "redis://redis:6379/0"
+      MONGO_URL: "mongodb://mongodb:27017"
+      JWT_SECRET_KEY: "${JWT_SECRET_KEY:-dev-jwt-secret-change-in-production}"
+      SHORTCODE_HMAC_SECRET: "${SHORTCODE_HMAC_SECRET:-dev-hmac-secret-change-in-production}"
+      BASE_URL: "http://localhost:8000"
+      DEBUG: "true"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - url-shortener-net
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: urlshortener
+      POSTGRES_USER: urlshortener
+      POSTGRES_PASSWORD: urlshortener
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U urlshortener -d urlshortener"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - url-shortener-net
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - url-shortener-net
+
+  # [TRACE: EDITED] Uncommented mongodb container to support Phase 2 high-throughput redirection logs.
+  mongodb:
+    image: mongo:7
+    ports:
+      - "27017:27017"
+    environment:
+      MONGO_INITDB_DATABASE: urlshortener_analytics
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - url-shortener-net
+
+volumes:
+  postgres_data:
+  redis_data:
+  mongo_data:
+
+networks:
+  url-shortener-net:
+    driver: bridge

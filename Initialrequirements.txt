@@ -1,0 +1,256 @@
+# URL Shortener Service — Requirements Specification
+
+## 1. Project Overview
+
+Build a production-grade URL shortener service that demonstrates:
+- **Greenfield**: Core service built from scratch (APIs, storage, reliability)
+- **Brownfield**: Analytics system, enhancements, refactors, bug fixes on the codebase we build
+- **Ambiguous Requirements**: Handling underspecified features with engineering judgment
+
+---
+
+## 2. Functional Requirements
+
+### Phase 1 — Greenfield Scope
+
+#### 2.1 Core URL Shortening (P0 — Must Have)
+
+| ID | Requirement | Details |
+|----|-------------|---------|
+| FR-01 | **Create Short URL** | `POST /api/shorten` — Accept a long URL, return a shortened URL with a unique short code (6-8 alphanumeric characters) |
+| FR-02 | **Redirect** | `GET /:shortCode` — Redirect to the original long URL (HTTP 301/302) |
+| FR-03 | **URL Validation** | Validate that submitted URLs are well-formed and reachable (configurable) |
+| FR-04 | **Duplicate Handling** | If the same long URL is submitted again by the same user, return the existing short URL |
+| FR-05 | **Custom Aliases** | Allow users to optionally specify a custom short code (e.g., `/my-brand`) with validation (length, allowed characters, uniqueness) |
+| FR-06 | **URL Expiration** | Support optional TTL (time-to-live) for short URLs; expired URLs return 410 Gone |
+| FR-07 | **Delete Short URL** | `DELETE /api/urls/:shortCode` — Soft-delete a short URL (owner only) |
+| FR-08 | **Get URL Info** | `GET /api/urls/:shortCode` — Return metadata: original URL, creation date, expiration, click count |
+
+#### 2.2 User Management & Authentication (P1 — Should Have)
+
+| ID | Requirement | Details |
+|----|-------------|---------|
+| FR-09 | **User Registration** | `POST /api/auth/register` — Create account with email + password |
+| FR-10 | **User Login** | `POST /api/auth/login` — Authenticate and receive JWT access + refresh tokens |
+| FR-11 | **Token Refresh** | `POST /api/auth/refresh` — Exchange refresh token for new access token |
+| FR-12 | **JWT Authentication** | Protected endpoints require valid JWT Bearer token; anonymous access allowed on redirect and public endpoints |
+| FR-13 | **User URL Dashboard** | `GET /api/urls` — List all URLs created by an authenticated user (paginated) |
+| FR-14 | **Rate Limiting** | Per-user and per-IP rate limiting on URL creation (configurable thresholds) |
+
+#### 2.3 Reliability & Operations (P1 — Should Have)
+
+| ID | Requirement | Details |
+|----|-------------|---------|
+| FR-15 | **Health Check** | `GET /health` — Returns service health, DB connectivity, uptime |
+| FR-16 | **Graceful Degradation** | If analytics recording fails (brownfield), redirect should still succeed |
+| FR-17 | **Idempotent Operations** | All create/delete operations are idempotent |
+
+---
+
+### Phase 2 — Brownfield Scope (Deferred)
+
+#### 2.4 Analytics (Brownfield — New Feature)
+
+| ID | Requirement | Details |
+|----|-------------|---------|
+| FR-18 | **Click Tracking** | Record each redirect event: timestamp, referrer, user-agent, IP (hashed), country (via IP geolocation) |
+| FR-19 | **Analytics API** | `GET /api/urls/{shortCode}/analytics` — Return click count, time-series data (clicks per day/hour), top referrers, top countries, device breakdown |
+| FR-20 | **Summary Statistics** | `GET /api/stats` — System-wide stats: total URLs, total redirects, active URLs |
+
+#### 2.5 Nice-to-Have (Brownfield — Enhancements)
+
+| ID | Requirement | Details |
+|----|-------------|---------|
+| FR-21 | **Bulk URL Creation** | `POST /api/shorten/bulk` — Accept array of URLs, return array of short URLs |
+| FR-22 | **QR Code Generation** | `GET /api/urls/{shortCode}/qr` — Generate QR code for the short URL |
+| FR-23 | **URL Preview** | `GET /api/urls/{shortCode}/preview` — Return Open Graph metadata of the target URL |
+
+#### 2.6 Brownfield Engineering Scenarios
+
+| Type | Scenario | Details |
+|------|----------|---------|
+| **New Feature** | Analytics System | Add full click tracking + analytics API backed by MongoDB |
+| **New Feature** | QR Code Generation | Add QR code endpoint for short URLs |
+| **Refactor** | Validation Middleware | Add centralized request/response validation |
+| **Bug Fix** | Edge-case Bug | Fix a deliberately planted edge-case (e.g., race condition on duplicate detection) |
+| **Performance** | Analytics Caching | Add caching layer for analytics query results |
+
+---
+
+## 3. Non-Functional Requirements
+
+### 3.1 Performance
+
+| ID | Requirement | Target |
+|----|-------------|--------|
+| NFR-01 | **Redirect Latency** | p99 < 50ms (redirect is the hot path) |
+| NFR-02 | **Create URL Latency** | p99 < 200ms |
+| NFR-03 | **Analytics Query Latency** | p99 < 500ms for single-URL analytics (brownfield) |
+| NFR-04 | **Throughput** | Support 1,000 redirects/sec per instance |
+
+### 3.2 Scalability
+
+| ID | Requirement | Target |
+|----|-------------|--------|
+| NFR-05 | **Horizontal Scalability** | Stateless application tier; scale by adding instances |
+| NFR-06 | **Storage Capacity** | Design to handle 100M+ URLs |
+| NFR-07 | **Analytics Volume** | Handle 1B+ click events with efficient querying (brownfield) |
+
+### 3.3 Reliability
+
+| ID | Requirement | Target |
+|----|-------------|--------|
+| NFR-08 | **Availability** | 99.9% uptime target |
+| NFR-09 | **Data Durability** | No URL mapping loss; analytics may tolerate minor loss |
+| NFR-10 | **Failure Isolation** | Analytics failures must not impact redirect path |
+
+### 3.4 Security
+
+| ID | Requirement | Target |
+|----|-------------|--------|
+| NFR-11 | **Input Validation** | Prevent SQL injection, XSS in URLs, SSRF via URL validation |
+| NFR-12 | **Rate Limiting** | Prevent abuse; configurable per endpoint |
+| NFR-13 | **Malicious URL Detection** | Basic check against known phishing/malware URL patterns |
+| NFR-14 | **IP Hashing** | Never store raw IP addresses; hash for analytics (brownfield) |
+| NFR-15 | **HTTPS Only** | All API communication over HTTPS (in production) |
+
+### 3.5 Observability
+
+| ID | Requirement | Target |
+|----|-------------|--------|
+| NFR-16 | **Structured Logging** | JSON-formatted logs with correlation IDs |
+| NFR-17 | **Metrics** | Request count, latency histograms, error rates |
+| NFR-18 | **Error Tracking** | Meaningful error codes and messages |
+
+### 3.6 Maintainability
+
+| ID | Requirement | Target |
+|----|-------------|--------|
+| NFR-19 | **Test Coverage** | > 80% unit test coverage; integration tests for all API endpoints |
+| NFR-20 | **API Documentation** | OpenAPI/Swagger specification (auto-generated by FastAPI) |
+| NFR-21 | **Code Quality** | Linting, formatting, consistent patterns |
+| NFR-22 | **Configuration** | Environment-based configuration (no hardcoded secrets) |
+
+---
+
+## 4. API Summary
+
+### Phase 1 — Greenfield APIs
+
+| Method | Endpoint | Auth | Description |
+|--------|----------|------|-------------|
+| `POST` | `/api/auth/register` | None | User registration |
+| `POST` | `/api/auth/login` | None | User login, returns JWT tokens |
+| `POST` | `/api/auth/refresh` | None (refresh token) | Refresh access token |
+| `POST` | `/api/shorten` | Required | Create short URL |
+| `GET` | `/{shortCode}` | None | Redirect to original URL |
+| `GET` | `/api/urls/{shortCode}` | Required | Get URL metadata |
+| `DELETE` | `/api/urls/{shortCode}` | Required | Delete (soft) a short URL |
+| `GET` | `/api/urls` | Required | List user's URLs (paginated) |
+| `GET` | `/health` | None | Health check |
+
+### Phase 2 — Brownfield APIs (Deferred)
+
+| Method | Endpoint | Auth | Description |
+|--------|----------|------|-------------|
+| `GET` | `/api/urls/{shortCode}/analytics` | Required | Get URL analytics |
+| `GET` | `/api/stats` | None | System-wide statistics |
+| `POST` | `/api/shorten/bulk` | Required | Bulk URL creation |
+| `GET` | `/api/urls/{shortCode}/qr` | Optional | QR code generation |
+
+---
+
+## 5. Scope Boundaries
+
+### In Scope — Greenfield
+- Backend REST API service (Python/FastAPI)
+- PostgreSQL for URL mappings and user data
+- Redis for caching (redirect lookups) and rate limiting
+- JWT-based authentication with user registration/login
+- Comprehensive testing (unit + integration)
+- API documentation (auto-generated via FastAPI/Swagger)
+- Docker containerization for easy setup
+
+### In Scope — Brownfield (Phase 2)
+- MongoDB for analytics event storage
+- Click tracking and analytics APIs
+- QR code generation, bulk creation
+- Validation middleware refactor
+- Edge-case bug fix
+- Analytics caching
+- Ambiguous requirement: "Link groups"
+
+### Out of Scope
+- Frontend/UI (API-only service)
+- Custom domain support
+- Real-time analytics (WebSocket/SSE)
+- CDN integration
+- Production deployment (CI/CD pipelines)
+- Multi-region deployment
+
+---
+
+## 6. Technology Stack ✅ Decided
+
+| Layer | Technology | Rationale |
+|-------|-----------|-----------|
+| **Language** | Python 3.11+ | Strong ecosystem, excellent for APIs, team familiarity |
+| **Framework** | FastAPI | Async-first, auto-generated OpenAPI docs, Pydantic validation, high performance |
+| **SQL Database** | PostgreSQL | Reliable, battle-tested for URL mappings, excellent indexing |
+| **NoSQL Database** | MongoDB (Brownfield) | Flexible schema for analytics events, natural fit for time-series click data |
+| **Cache** | Redis | In-memory caching for redirect lookups, rate limiting, session management |
+| **ORM** | SQLAlchemy (async) | Mature Python ORM, async support via `asyncpg` |
+| **Auth** | PyJWT + bcrypt | JWT token generation/validation, password hashing |
+| **Testing** | pytest + httpx | Standard Python testing stack; `httpx` for async FastAPI test client |
+| **API Docs** | Swagger/OpenAPI | Auto-generated by FastAPI — zero additional effort |
+| **Containerization** | Docker + Docker Compose | Simple local setup: app + PostgreSQL + Redis (+ MongoDB in brownfield) |
+| **Linting** | Ruff + mypy | Fast Python linter (Ruff), type checking (mypy) |
+| **Migrations** | Alembic | Database migration management for PostgreSQL |
+
+---
+
+## 7. Database Strategy ✅ Decided
+
+### Separated Stores Architecture
+
+```
+┌─────────────────────────────────────────────┐
+│              FastAPI Application             │
+├──────────────────┬──────────────────────────┤
+│   URL Service    │   Analytics Service      │
+│                  │   (Brownfield)            │
+├──────────────────┼──────────────────────────┤
+│   PostgreSQL     │   MongoDB                │
+│   ─────────      │   ───────  (Brownfield)  │
+│   • urls         │   • click_events         │
+│   • users        │   • aggregated_stats     │
+│   • refresh_tkns │                          │
+└──────────────────┴──────────────────────────┘
+         │
+    ┌────┴────┐
+    │  Redis  │
+    │  ─────  │
+    │  • URL cache     │
+    │  • Rate limits   │
+    └─────────┘
+```
+
+**Rationale**: 
+- **PostgreSQL** is ideal for URL mappings — strong consistency, ACID transactions, indexed lookups by short code
+- **MongoDB** (added in brownfield) is a natural fit for analytics — flexible schema, efficient time-series queries, handles high write throughput for click events
+- **Redis** bridges both phases — caching hot redirect paths, enforcing rate limits
+- Clean separation allows independent scaling of read-heavy (redirects) vs write-heavy (click tracking) paths
+
+---
+
+## 8. All Decisions ✅ Finalized
+
+| Decision | Choice | Rationale |
+|----------|--------|-----------|
+| **Short Code Generation** | Hybrid (counter + Base62 + shuffle) | Guaranteed uniqueness from counter, non-predictability from character shuffling |
+| **Authentication** | JWT with user registration | Full auth flow: register → login → JWT access/refresh tokens |
+| **Ambiguous Requirement** | "Add support for link groups" | Intentionally vague; demonstrates interpretation, assumptions, and defensible implementation |
+| **Brownfield Scope** | 5 items confirmed | Analytics system, QR codes, validation refactor, race condition bug fix, analytics caching |
+
+> [!NOTE]
+> All requirements are locked. Proceeding to High-Level Design.

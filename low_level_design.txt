@@ -1,0 +1,2586 @@
+# URL Shortener Service — Low-Level Design
+
+## 1. Configuration Module
+
+### 1.1 `app/config.py`
+
+```python
+from pydantic_settings import BaseSettings
+from pydantic import Field
+from functools import lru_cache
+
+
+class Settings(BaseSettings):
+    """Centralized application configuration loaded from environment variables."""
+
+    # ── App ──────────────────────────────────────────────
+    APP_NAME: str = "URL Shortener"
+    APP_VERSION: str = "1.0.0"
+    DEBUG: bool = False
+    BASE_URL: str = "http://localhost:8000"  # Used to construct full short URLs
+
+    # ── PostgreSQL ───────────────────────────────────────
+    DATABASE_URL: str = "postgresql+asyncpg://user:pass@localhost:5432/urlshortener"
+    DB_POOL_SIZE: int = 20
+    DB_MAX_OVERFLOW: int = 10
+    DB_POOL_TIMEOUT: int = 30          # seconds
+    DB_ECHO: bool = False               # SQL query logging
+
+    # ── Redis ────────────────────────────────────────────
+    REDIS_URL: str = "redis://localhost:6379/0"
+    REDIS_URL_CACHE_TTL: int = 3600     # 1 hour in seconds
+    REDIS_POOL_SIZE: int = 10
+
+    # ── JWT Auth ─────────────────────────────────────────
+    JWT_SECRET_KEY: str = "CHANGE-ME-IN-PRODUCTION"
+    JWT_ALGORITHM: str = "HS256"
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
+    REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+
+    # ── Password Hashing ────────────────────────────────
+    BCRYPT_ROUNDS: int = 12
+
+    # ── URL Shortening ───────────────────────────────────
+    SHORT_CODE_LENGTH: int = 7
+    MAX_CUSTOM_ALIAS_LENGTH: int = 30
+    MIN_CUSTOM_ALIAS_LENGTH: int = 3
+    ALLOWED_SCHEMES: list[str] = ["http", "https"]
+    VALIDATE_URL_REACHABILITY: bool = False   # Disabled by default (adds latency)
+    URL_REACHABILITY_TIMEOUT: int = 5         # seconds
+    SHORTCODE_HMAC_SECRET: str = "CHANGE-ME-SHORTCODE-SECRET"
+
+    # ── Rate Limiting ────────────────────────────────────
+    RATE_LIMIT_SHORTEN: int = 100       # requests per minute (authenticated)
+    RATE_LIMIT_REDIRECT: int = 500      # requests per minute (anonymous)
+    RATE_LIMIT_AUTH: int = 10           # requests per minute
+    RATE_LIMIT_WINDOW_SECONDS: int = 60
+
+    model_config = {
+        "env_file": ".env",
+        "env_file_encoding": "utf-8",
+        "case_sensitive": True,
+    }
+
+
+@lru_cache()
+def get_settings() -> Settings:
+    """Singleton settings instance, cached for app lifetime."""
+    return Settings()
+```
+
+---
+
+## 2. Core Infrastructure
+
+### 2.1 `app/core/database.py` — Async SQLAlchemy Setup
+
+```python
+from sqlalchemy.ext.asyncio import (
+    create_async_engine,
+    AsyncSession,
+    async_sessionmaker,
+)
+from sqlalchemy.orm import DeclarativeBase
+from app.config import get_settings
+import uuid
+from datetime import datetime, timezone
+from sqlalchemy import Column, DateTime, Boolean
+from sqlalchemy.dialects.postgresql import UUID
+
+
+class Base(DeclarativeBase):
+    """Base class for all ORM models with common columns."""
+    pass
+
+
+class TimestampMixin:
+    """Mixin that adds created_at and updated_at columns."""
+    created_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+    updated_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
+# Engine and session factory (initialized in lifespan)
+engine = None
+async_session_factory = None
+
+
+async def init_db():
+    """Initialize database engine and session factory."""
+    global engine, async_session_factory
+    settings = get_settings()
+    engine = create_async_engine(
+        settings.DATABASE_URL,
+        pool_size=settings.DB_POOL_SIZE,
+        max_overflow=settings.DB_MAX_OVERFLOW,
+        pool_timeout=settings.DB_POOL_TIMEOUT,
+        echo=settings.DB_ECHO,
+    )
+    async_session_factory = async_sessionmaker(
+        engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+
+async def close_db():
+    """Dispose of the engine connection pool."""
+    global engine
+    if engine:
+        await engine.dispose()
+
+
+async def get_db() -> AsyncSession:
+    """FastAPI dependency: yields a database session per request."""
+    async with async_session_factory() as session:
+        try:
+            yield session
+            await session.commit()
+        except Exception:
+            await session.rollback()
+            raise
+```
+
+### 2.2 `app/core/redis.py` — Redis Connection Manager
+
+```python
+import redis.asyncio as aioredis
+from app.config import get_settings
+import json
+from typing import Optional
+import logging
+
+logger = logging.getLogger(__name__)
+
+redis_client: Optional[aioredis.Redis] = None
+
+
+async def init_redis():
+    """Initialize Redis connection pool."""
+    global redis_client
+    settings = get_settings()
+    redis_client = aioredis.from_url(
+        settings.REDIS_URL,
+        max_connections=settings.REDIS_POOL_SIZE,
+        decode_responses=True,
+    )
+
+
+async def close_redis():
+    """Close Redis connection pool."""
+    global redis_client
+    if redis_client:
+        await redis_client.close()
+
+
+def get_redis() -> aioredis.Redis:
+    """FastAPI dependency: returns Redis client."""
+    return redis_client
+
+
+class CacheManager:
+    """Handles all Redis caching operations with graceful degradation."""
+
+    def __init__(self, redis: aioredis.Redis):
+        self.redis = redis
+        self.settings = get_settings()
+
+    async def get_url(self, short_code: str) -> Optional[dict]:
+        """Get cached URL mapping. Returns None on miss or Redis failure."""
+        try:
+            data = await self.redis.get(f"url:{short_code}")
+            return json.loads(data) if data else None
+        except Exception as e:
+            logger.warning(f"Redis GET failed for url:{short_code}: {e}")
+            return None
+
+    async def set_url(self, short_code: str, original_url: str,
+                      expires_at: Optional[str] = None) -> None:
+        """Cache URL mapping with TTL."""
+        try:
+            payload = {"original_url": original_url, "expires_at": expires_at}
+            ttl = self.settings.REDIS_URL_CACHE_TTL
+            await self.redis.setex(
+                f"url:{short_code}", ttl, json.dumps(payload)
+            )
+        except Exception as e:
+            logger.warning(f"Redis SET failed for url:{short_code}: {e}")
+
+    async def delete_url(self, short_code: str) -> None:
+        """Invalidate cached URL mapping."""
+        try:
+            await self.redis.delete(f"url:{short_code}")
+        except Exception as e:
+            logger.warning(f"Redis DELETE failed for url:{short_code}: {e}")
+
+    async def check_rate_limit(self, key: str, limit: int,
+                                window: int) -> tuple[bool, int]:
+        """
+        Sliding window rate limiter.
+        Returns (is_allowed, remaining_requests).
+        """
+        try:
+            pipe = self.redis.pipeline()
+            pipe.incr(key)
+            pipe.expire(key, window)
+            results = await pipe.execute()
+            current_count = results[0]
+            remaining = max(0, limit - current_count)
+            return current_count <= limit, remaining
+        except Exception as e:
+            logger.warning(f"Rate limit check failed for {key}: {e}")
+            return True, limit  # Fail open — don't block on Redis failure
+
+    async def health_check(self) -> tuple[bool, float]:
+        """Check Redis connectivity. Returns (is_healthy, latency_ms)."""
+        import time
+        try:
+            start = time.monotonic()
+            await self.redis.ping()
+            latency = (time.monotonic() - start) * 1000
+            return True, round(latency, 2)
+        except Exception:
+            return False, 0.0
+```
+
+### 2.3 `app/core/security.py` — JWT & Password Utilities
+
+```python
+import jwt
+import bcrypt
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+from uuid import UUID
+from app.config import get_settings
+import hashlib
+import secrets
+
+
+def hash_password(password: str) -> str:
+    """Hash a password using bcrypt."""
+    settings = get_settings()
+    salt = bcrypt.gensalt(rounds=settings.BCRYPT_ROUNDS)
+    return bcrypt.hashpw(password.encode("utf-8"), salt).decode("utf-8")
+
+
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    """Verify a password against its bcrypt hash."""
+    return bcrypt.checkpw(
+        plain_password.encode("utf-8"),
+        hashed_password.encode("utf-8"),
+    )
+
+
+def create_access_token(user_id: UUID, email: str) -> str:
+    """Create a short-lived JWT access token."""
+    settings = get_settings()
+    now = datetime.now(timezone.utc)
+    payload = {
+        "sub": str(user_id),
+        "email": email,
+        "type": "access",
+        "iat": now,
+        "exp": now + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
+    }
+    return jwt.encode(payload, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
+
+
+def create_refresh_token(user_id: UUID) -> tuple[str, str]:
+    """
+    Create a refresh token.
+    Returns (raw_token, token_hash) — raw is sent to client, hash is stored in DB.
+    """
+    raw_token = secrets.token_urlsafe(64)
+    token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
+    return raw_token, token_hash
+
+
+def decode_access_token(token: str) -> Optional[dict]:
+    """
+    Decode and validate a JWT access token.
+    Returns payload dict or None if invalid/expired.
+    """
+    settings = get_settings()
+    try:
+        payload = jwt.decode(
+            token,
+            settings.JWT_SECRET_KEY,
+            algorithms=[settings.JWT_ALGORITHM],
+        )
+        if payload.get("type") != "access":
+            return None
+        return payload
+    except jwt.ExpiredSignatureError:
+        return None
+    except jwt.InvalidTokenError:
+        return None
+
+
+def hash_refresh_token(raw_token: str) -> str:
+    """Hash a raw refresh token for DB lookup."""
+    return hashlib.sha256(raw_token.encode()).hexdigest()
+```
+
+### 2.4 `app/core/exceptions.py` — Custom Exception Hierarchy
+
+```python
+from typing import Optional, Any
+
+
+class AppException(Exception):
+    """Base exception for all application errors."""
+
+    def __init__(
+        self,
+        status_code: int,
+        error_code: str,
+        message: str,
+        details: Optional[dict[str, Any]] = None,
+    ):
+        self.status_code = status_code
+        self.error_code = error_code
+        self.message = message
+        self.details = details or {}
+        super().__init__(message)
+
+
+class InvalidURLError(AppException):
+    def __init__(self, message: str = "The provided URL is invalid.",
+                 details: Optional[dict] = None):
+        super().__init__(400, "INVALID_URL", message, details)
+
+
+class InvalidAliasError(AppException):
+    def __init__(self, message: str = "The custom alias is invalid.",
+                 details: Optional[dict] = None):
+        super().__init__(400, "INVALID_ALIAS", message, details)
+
+
+class UnauthorizedError(AppException):
+    def __init__(self, message: str = "Authentication required."):
+        super().__init__(401, "UNAUTHORIZED", message)
+
+
+class TokenExpiredError(AppException):
+    def __init__(self, message: str = "Token has expired."):
+        super().__init__(401, "TOKEN_EXPIRED", message)
+
+
+class ForbiddenError(AppException):
+    def __init__(self, message: str = "You do not have permission to access this resource."):
+        super().__init__(403, "FORBIDDEN", message)
+
+
+class URLNotFoundError(AppException):
+    def __init__(self, short_code: str):
+        super().__init__(404, "URL_NOT_FOUND",
+                         f"Short URL '{short_code}' not found.")
+
+
+class AliasTakenError(AppException):
+    def __init__(self, alias: str):
+        super().__init__(409, "ALIAS_TAKEN",
+                         f"The alias '{alias}' is already in use.")
+
+
+class EmailTakenError(AppException):
+    def __init__(self):
+        super().__init__(409, "EMAIL_TAKEN",
+                         "An account with this email already exists.")
+
+
+class URLExpiredError(AppException):
+    def __init__(self, short_code: str):
+        super().__init__(410, "URL_EXPIRED",
+                         f"Short URL '{short_code}' has expired.")
+
+
+class RateLimitError(AppException):
+    def __init__(self, retry_after: int = 60):
+        super().__init__(
+            429, "RATE_LIMITED",
+            "Rate limit exceeded. Please try again later.",
+            details={"retry_after_seconds": retry_after},
+        )
+```
+
+### 2.5 `app/core/middleware.py` — Cross-Cutting Middleware
+
+```python
+import uuid
+import time
+import logging
+from fastapi import Request, Response
+from fastapi.responses import JSONResponse
+from starlette.middleware.base import BaseHTTPMiddleware
+from app.core.exceptions import AppException
+
+logger = logging.getLogger(__name__)
+
+
+class CorrelationIdMiddleware(BaseHTTPMiddleware):
+    """Adds a unique request_id to every request for tracing."""
+
+    async def dispatch(self, request: Request, call_next):
+        request_id = request.headers.get("X-Request-ID", str(uuid.uuid4()))
+        request.state.request_id = request_id
+
+        start_time = time.monotonic()
+        response: Response = await call_next(request)
+        duration_ms = round((time.monotonic() - start_time) * 1000, 2)
+
+        response.headers["X-Request-ID"] = request_id
+        response.headers["X-Response-Time-Ms"] = str(duration_ms)
+
+        logger.info(
+            "request_completed",
+            extra={
+                "request_id": request_id,
+                "method": request.method,
+                "path": request.url.path,
+                "status_code": response.status_code,
+                "duration_ms": duration_ms,
+            },
+        )
+
+        return response
+
+
+async def app_exception_handler(request: Request, exc: AppException) -> JSONResponse:
+    """Global handler for all AppException subclasses."""
+    request_id = getattr(request.state, "request_id", "unknown")
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "error": {
+                "code": exc.error_code,
+                "message": exc.message,
+                "details": exc.details,
+                "request_id": request_id,
+            }
+        },
+    )
+
+
+async def generic_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Catch-all handler for unhandled exceptions."""
+    request_id = getattr(request.state, "request_id", "unknown")
+    logger.exception(
+        "unhandled_exception",
+        extra={"request_id": request_id, "error": str(exc)},
+    )
+    return JSONResponse(
+        status_code=500,
+        content={
+            "error": {
+                "code": "INTERNAL_ERROR",
+                "message": "An unexpected error occurred.",
+                "details": {},
+                "request_id": request_id,
+            }
+        },
+    )
+```
+
+---
+
+## 3. ORM Models
+
+### 3.1 `app/models/user.py`
+
+```python
+import uuid
+from sqlalchemy import Column, String, Boolean
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.orm import relationship
+from app.core.database import Base, TimestampMixin
+
+
+class User(Base, TimestampMixin):
+    __tablename__ = "users"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    email = Column(String(255), unique=True, nullable=False, index=True)
+    password_hash = Column(String(255), nullable=False)
+    is_active = Column(Boolean, default=True, nullable=False)
+
+    # Relationships
+    urls = relationship("URL", back_populates="user", lazy="selectin")
+    refresh_tokens = relationship(
+        "RefreshToken", back_populates="user", lazy="selectin"
+    )
+
+    def __repr__(self):
+        return f"<User(id={self.id}, email={self.email})>"
+```
+
+### 3.2 `app/models/url.py`
+
+```python
+import uuid
+from sqlalchemy import (
+    Column, String, Text, Boolean, BigInteger,
+    ForeignKey, DateTime, Index
+)
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.orm import relationship
+from app.core.database import Base, TimestampMixin
+
+
+class URL(Base, TimestampMixin):
+    __tablename__ = "urls"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    short_code = Column(String(30), unique=True, nullable=False, index=True)
+    original_url = Column(Text, nullable=False)
+    user_id = Column(
+        UUID(as_uuid=True), ForeignKey("users.id"), nullable=False
+    )
+    is_custom_alias = Column(Boolean, default=False, nullable=False)
+    is_active = Column(Boolean, default=True, nullable=False)
+    click_count = Column(BigInteger, default=0, nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=True)
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
+
+    # Relationships
+    user = relationship("User", back_populates="urls")
+
+    # Composite indexes
+    __table_args__ = (
+        Index("ix_urls_original_url_user_id", "original_url", "user_id"),
+        Index(
+            "ix_urls_expires_at_active",
+            "expires_at",
+            postgresql_where=(is_active == True),  # Partial index
+        ),
+    )
+
+    def __repr__(self):
+        return f"<URL(short_code={self.short_code}, url={self.original_url[:50]})>"
+```
+
+### 3.3 `app/models/token.py`
+
+```python
+import uuid
+from sqlalchemy import Column, String, Boolean, ForeignKey, DateTime
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.orm import relationship
+from app.core.database import Base
+from datetime import datetime, timezone
+
+
+class RefreshToken(Base):
+    __tablename__ = "refresh_tokens"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(
+        UUID(as_uuid=True), ForeignKey("users.id"), nullable=False, index=True
+    )
+    token_hash = Column(String(64), unique=True, nullable=False, index=True)
+    is_revoked = Column(Boolean, default=False, nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    created_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+    # Relationships
+    user = relationship("User", back_populates="refresh_tokens")
+
+    def __repr__(self):
+        return f"<RefreshToken(id={self.id}, user_id={self.user_id})>"
+```
+
+### 3.4 `app/models/__init__.py`
+
+```python
+"""ORM models package — import all models here for Alembic discovery."""
+from app.models.user import User
+from app.models.url import URL
+from app.models.token import RefreshToken
+
+__all__ = ["User", "URL", "RefreshToken"]
+```
+
+---
+
+## 4. Pydantic Schemas (Request/Response)
+
+### 4.1 `app/schemas/auth.py`
+
+```python
+from pydantic import BaseModel, EmailStr, Field, field_validator
+from uuid import UUID
+from datetime import datetime
+import re
+
+
+class RegisterRequest(BaseModel):
+    """User registration request."""
+    email: EmailStr
+    password: str = Field(..., min_length=8, max_length=128)
+
+    @field_validator("password")
+    @classmethod
+    def validate_password_strength(cls, v: str) -> str:
+        if not re.search(r"[A-Z]", v):
+            raise ValueError("Password must contain at least one uppercase letter")
+        if not re.search(r"[a-z]", v):
+            raise ValueError("Password must contain at least one lowercase letter")
+        if not re.search(r"\d", v):
+            raise ValueError("Password must contain at least one digit")
+        if not re.search(r"[!@#$%^&*(),.?\":{}|<>]", v):
+            raise ValueError("Password must contain at least one special character")
+        return v
+
+
+class LoginRequest(BaseModel):
+    """User login request."""
+    email: EmailStr
+    password: str
+
+
+class TokenResponse(BaseModel):
+    """JWT token pair response."""
+    access_token: str
+    refresh_token: str
+    token_type: str = "bearer"
+    expires_in: int  # seconds until access token expiry
+
+
+class RefreshRequest(BaseModel):
+    """Token refresh request."""
+    refresh_token: str
+
+
+class UserResponse(BaseModel):
+    """Public user information."""
+    id: UUID
+    email: str
+    is_active: bool
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+```
+
+### 4.2 `app/schemas/url.py`
+
+```python
+from pydantic import BaseModel, Field, field_validator, HttpUrl
+from typing import Optional
+from uuid import UUID
+from datetime import datetime
+import re
+
+
+class CreateURLRequest(BaseModel):
+    """Request to create a short URL."""
+    url: str = Field(..., description="The original long URL to shorten")
+    custom_alias: Optional[str] = Field(
+        None, description="Optional custom short code"
+    )
+    expires_in_hours: Optional[int] = Field(
+        None, ge=1, le=8760,  # max 1 year
+        description="Optional TTL in hours"
+    )
+
+    @field_validator("url")
+    @classmethod
+    def validate_url_format(cls, v: str) -> str:
+        """Basic URL format validation."""
+        if not v.startswith(("http://", "https://")):
+            raise ValueError("URL must start with http:// or https://")
+        if len(v) > 2048:
+            raise ValueError("URL must not exceed 2048 characters")
+        return v.strip()
+
+    @field_validator("custom_alias")
+    @classmethod
+    def validate_custom_alias(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        v = v.strip().lower()
+        if not re.match(r"^[a-z0-9][a-z0-9\-_]{1,28}[a-z0-9]$", v):
+            raise ValueError(
+                "Alias must be 3-30 chars: alphanumeric, hyphens, underscores. "
+                "Must start and end with alphanumeric."
+            )
+        # Reserved words
+        reserved = {"api", "health", "admin", "static", "docs", "redoc"}
+        if v in reserved:
+            raise ValueError(f"'{v}' is a reserved word and cannot be used as an alias.")
+        return v
+
+
+class URLResponse(BaseModel):
+    """Response for a single URL."""
+    id: UUID
+    short_code: str
+    short_url: str        # Full URL: {base_url}/{short_code}
+    original_url: str
+    is_custom_alias: bool
+    is_active: bool
+    click_count: int
+    expires_at: Optional[datetime]
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class URLListResponse(BaseModel):
+    """Paginated list of URLs."""
+    items: list[URLResponse]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+```
+
+### 4.3 `app/schemas/common.py`
+
+```python
+from pydantic import BaseModel, Field
+from typing import Optional, Any
+
+
+class ErrorDetail(BaseModel):
+    """Standard error response body."""
+    code: str
+    message: str
+    details: dict[str, Any] = {}
+    request_id: str
+
+
+class ErrorResponse(BaseModel):
+    """Wrapper for error responses."""
+    error: ErrorDetail
+
+
+class PaginationParams(BaseModel):
+    """Query parameters for paginated endpoints."""
+    page: int = Field(1, ge=1, description="Page number")
+    page_size: int = Field(20, ge=1, le=100, description="Items per page")
+
+    @property
+    def offset(self) -> int:
+        return (self.page - 1) * self.page_size
+
+
+class HealthCheckResponse(BaseModel):
+    """Health check response."""
+
+    class ComponentHealth(BaseModel):
+        status: str  # "up" | "down"
+        latency_ms: float
+
+    status: str  # "healthy" | "degraded" | "unhealthy"
+    uptime_seconds: float
+    version: str
+    checks: dict[str, ComponentHealth]
+```
+
+---
+
+## 5. Repository Layer
+
+### 5.1 `app/repositories/user_repository.py`
+
+```python
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
+from uuid import UUID
+from typing import Optional
+from app.models.user import User
+
+
+class UserRepository:
+    """Data access layer for User entities."""
+
+    def __init__(self, db: AsyncSession):
+        self.db = db
+
+    async def create(self, email: str, password_hash: str) -> User:
+        """Insert a new user. Raises IntegrityError if email exists."""
+        user = User(email=email, password_hash=password_hash)
+        self.db.add(user)
+        await self.db.flush()  # Populate id without committing
+        return user
+
+    async def get_by_id(self, user_id: UUID) -> Optional[User]:
+        """Fetch user by primary key."""
+        result = await self.db.execute(
+            select(User).where(User.id == user_id, User.is_active == True)
+        )
+        return result.scalar_one_or_none()
+
+    async def get_by_email(self, email: str) -> Optional[User]:
+        """Fetch user by email (for login)."""
+        result = await self.db.execute(
+            select(User).where(User.email == email, User.is_active == True)
+        )
+        return result.scalar_one_or_none()
+```
+
+### 5.2 `app/repositories/url_repository.py`
+
+```python
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, func, update
+from uuid import UUID
+from typing import Optional
+from datetime import datetime, timezone
+from app.models.url import URL
+
+
+class URLRepository:
+    """Data access layer for URL entities."""
+
+    def __init__(self, db: AsyncSession):
+        self.db = db
+
+    async def create(
+        self,
+        short_code: str,
+        original_url: str,
+        user_id: UUID,
+        is_custom_alias: bool = False,
+        expires_at: Optional[datetime] = None,
+    ) -> URL:
+        """Insert a new URL mapping."""
+        url = URL(
+            short_code=short_code,
+            original_url=original_url,
+            user_id=user_id,
+            is_custom_alias=is_custom_alias,
+            expires_at=expires_at,
+        )
+        self.db.add(url)
+        await self.db.flush()
+        return url
+
+    async def get_by_short_code(self, short_code: str) -> Optional[URL]:
+        """Fetch active URL by short code (used for redirects)."""
+        result = await self.db.execute(
+            select(URL).where(
+                URL.short_code == short_code,
+                URL.is_active == True,
+            )
+        )
+        return result.scalar_one_or_none()
+
+    async def get_by_original_url_and_user(
+        self, original_url: str, user_id: UUID
+    ) -> Optional[URL]:
+        """Check for duplicate: same user + same URL → return existing."""
+        result = await self.db.execute(
+            select(URL).where(
+                URL.original_url == original_url,
+                URL.user_id == user_id,
+                URL.is_active == True,
+            )
+        )
+        return result.scalar_one_or_none()
+
+    async def get_by_id_and_user(
+        self, url_id: UUID, user_id: UUID
+    ) -> Optional[URL]:
+        """Fetch URL by ID with ownership check."""
+        result = await self.db.execute(
+            select(URL).where(
+                URL.id == url_id,
+                URL.user_id == user_id,
+                URL.is_active == True,
+            )
+        )
+        return result.scalar_one_or_none()
+
+    async def list_by_user(
+        self, user_id: UUID, offset: int, limit: int
+    ) -> tuple[list[URL], int]:
+        """
+        Paginated list of URLs for a user.
+        Returns (urls, total_count).
+        """
+        # Count query
+        count_result = await self.db.execute(
+            select(func.count(URL.id)).where(
+                URL.user_id == user_id,
+                URL.is_active == True,
+            )
+        )
+        total = count_result.scalar_one()
+
+        # Data query
+        result = await self.db.execute(
+            select(URL)
+            .where(URL.user_id == user_id, URL.is_active == True)
+            .order_by(URL.created_at.desc())
+            .offset(offset)
+            .limit(limit)
+        )
+        urls = list(result.scalars().all())
+        return urls, total
+
+    async def soft_delete(self, url: URL) -> None:
+        """Soft-delete a URL (set is_active=False, record deleted_at)."""
+        url.is_active = False
+        url.deleted_at = datetime.now(timezone.utc)
+        await self.db.flush()
+
+    async def increment_click_count(self, short_code: str) -> None:
+        """Atomically increment click count using SQL UPDATE."""
+        await self.db.execute(
+            update(URL)
+            .where(URL.short_code == short_code)
+            .values(click_count=URL.click_count + 1)
+        )
+        await self.db.flush()
+
+    async def check_short_code_exists(self, short_code: str) -> bool:
+        """Check if a short code is already in use (including deleted URLs)."""
+        result = await self.db.execute(
+            select(func.count(URL.id)).where(URL.short_code == short_code)
+        )
+        return result.scalar_one() > 0
+```
+
+### 5.3 `app/repositories/token_repository.py`
+
+```python
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, update
+from uuid import UUID
+from typing import Optional
+from datetime import datetime, timezone, timedelta
+from app.models.token import RefreshToken
+from app.config import get_settings
+
+
+class TokenRepository:
+    """Data access layer for RefreshToken entities."""
+
+    def __init__(self, db: AsyncSession):
+        self.db = db
+
+    async def create(self, user_id: UUID, token_hash: str) -> RefreshToken:
+        """Store a new refresh token hash."""
+        settings = get_settings()
+        token = RefreshToken(
+            user_id=user_id,
+            token_hash=token_hash,
+            expires_at=datetime.now(timezone.utc)
+            + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS),
+        )
+        self.db.add(token)
+        await self.db.flush()
+        return token
+
+    async def get_by_hash(self, token_hash: str) -> Optional[RefreshToken]:
+        """Find a valid (non-revoked, non-expired) refresh token by hash."""
+        result = await self.db.execute(
+            select(RefreshToken).where(
+                RefreshToken.token_hash == token_hash,
+                RefreshToken.is_revoked == False,
+                RefreshToken.expires_at > datetime.now(timezone.utc),
+            )
+        )
+        return result.scalar_one_or_none()
+
+    async def revoke(self, token: RefreshToken) -> None:
+        """Revoke a specific refresh token."""
+        token.is_revoked = True
+        await self.db.flush()
+
+    async def revoke_all_for_user(self, user_id: UUID) -> int:
+        """Revoke all refresh tokens for a user (e.g., password change)."""
+        result = await self.db.execute(
+            update(RefreshToken)
+            .where(
+                RefreshToken.user_id == user_id,
+                RefreshToken.is_revoked == False,
+            )
+            .values(is_revoked=True)
+        )
+        await self.db.flush()
+        return result.rowcount
+```
+
+---
+
+## 6. Service Layer
+
+### 6.1 `app/services/url_validator.py`
+
+```python
+from urllib.parse import urlparse
+import re
+import logging
+from typing import Optional
+from app.config import get_settings
+
+logger = logging.getLogger(__name__)
+
+# Basic patterns for known malicious URL indicators
+MALICIOUS_PATTERNS = [
+    r"(?i)phishing",
+    r"(?i)malware",
+    r"(?i)\.exe\s*$",
+    r"(?i)data:text/html",
+]
+
+
+class URLValidator:
+    """Validates URLs for format, scheme, and basic safety checks."""
+
+    def __init__(self):
+        self.settings = get_settings()
+
+    def validate(self, url: str) -> tuple[bool, Optional[str]]:
+        """
+        Validate a URL.
+        Returns (is_valid, error_message).
+        """
+        # 1. Parse URL structure
+        try:
+            parsed = urlparse(url)
+        except Exception:
+            return False, "Unable to parse URL"
+
+        # 2. Check scheme
+        if parsed.scheme not in self.settings.ALLOWED_SCHEMES:
+            return False, (
+                f"URL scheme must be one of: {self.settings.ALLOWED_SCHEMES}"
+            )
+
+        # 3. Check hostname exists
+        if not parsed.hostname:
+            return False, "URL must have a valid hostname"
+
+        # 4. Block private/internal IPs (SSRF prevention)
+        hostname = parsed.hostname.lower()
+        blocked_hosts = {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
+        if hostname in blocked_hosts:
+            return False, "URLs pointing to localhost are not allowed"
+
+        # 5. Check for private IP ranges
+        if self._is_private_ip(hostname):
+            return False, "URLs pointing to private IP ranges are not allowed"
+
+        # 6. Basic malicious URL detection
+        for pattern in MALICIOUS_PATTERNS:
+            if re.search(pattern, url):
+                return False, "URL matches known malicious patterns"
+
+        # 7. Length check
+        if len(url) > 2048:
+            return False, "URL must not exceed 2048 characters"
+
+        return True, None
+
+    def _is_private_ip(self, hostname: str) -> bool:
+        """Check if hostname is a private IP address."""
+        import ipaddress
+        try:
+            ip = ipaddress.ip_address(hostname)
+            return ip.is_private or ip.is_reserved or ip.is_loopback
+        except ValueError:
+            return False  # Not an IP address (hostname), allow it
+```
+
+### 6.2 `app/services/shortcode_generator.py`
+
+```python
+import hmac
+import hashlib
+from app.config import get_settings
+from app.utils.base62 import base62_encode
+
+
+class ShortCodeGenerator:
+    """
+    Hybrid short code generator.
+    Uses a counter (DB sequence) → Base62 encode → deterministic shuffle.
+    """
+
+    def __init__(self):
+        self.settings = get_settings()
+        self.code_length = self.settings.SHORT_CODE_LENGTH
+
+    def generate(self, sequence_value: int) -> str:
+        """
+        Generate a short code from a sequence value.
+
+        Steps:
+        1. Base62 encode the sequence value
+        2. Pad to target length
+        3. Deterministic shuffle using HMAC seed
+        """
+        # Step 1: Base62 encode
+        raw_code = base62_encode(sequence_value)
+
+        # Step 2: Pad to minimum length
+        if len(raw_code) < self.code_length:
+            raw_code = raw_code.rjust(self.code_length, "0")
+
+        # Step 3: Deterministic shuffle
+        shuffled = self._shuffle(raw_code, sequence_value)
+
+        return shuffled
+
+    def _shuffle(self, code: str, sequence_value: int) -> str:
+        """
+        Fisher-Yates shuffle with deterministic seed derived from
+        HMAC(sequence_value, server_secret).
+        """
+        # Generate deterministic seed
+        secret = self.settings.SHORTCODE_HMAC_SECRET.encode()
+        seed_bytes = hmac.new(
+            secret,
+            str(sequence_value).encode(),
+            hashlib.sha256,
+        ).digest()
+
+        chars = list(code)
+        n = len(chars)
+
+        # Use seed bytes to drive shuffle
+        for i in range(n - 1, 0, -1):
+            # Use seed bytes cyclically for deterministic randomness
+            byte_index = (n - 1 - i) % len(seed_bytes)
+            j = seed_bytes[byte_index] % (i + 1)
+            chars[i], chars[j] = chars[j], chars[i]
+
+        return "".join(chars)
+```
+
+### 6.3 `app/utils/base62.py`
+
+```python
+"""Base62 encoding/decoding utilities."""
+
+CHARSET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+BASE = len(CHARSET)  # 62
+
+
+def base62_encode(number: int) -> str:
+    """Encode a non-negative integer to a Base62 string."""
+    if number < 0:
+        raise ValueError("Cannot encode negative numbers")
+    if number == 0:
+        return CHARSET[0]
+
+    chars = []
+    while number > 0:
+        chars.append(CHARSET[number % BASE])
+        number //= BASE
+
+    return "".join(reversed(chars))
+
+
+def base62_decode(encoded: str) -> int:
+    """Decode a Base62 string to an integer."""
+    number = 0
+    for char in encoded:
+        index = CHARSET.index(char)
+        number = number * BASE + index
+    return number
+```
+
+### 6.4 `app/services/auth_service.py`
+
+```python
+from uuid import UUID
+from sqlalchemy.exc import IntegrityError
+from app.repositories.user_repository import UserRepository
+from app.repositories.token_repository import TokenRepository
+from app.core.security import (
+    hash_password, verify_password,
+    create_access_token, create_refresh_token,
+    hash_refresh_token,
+)
+from app.core.exceptions import (
+    EmailTakenError, UnauthorizedError,
+)
+from app.schemas.auth import TokenResponse
+from app.config import get_settings
+
+
+class AuthService:
+    """Business logic for authentication and user management."""
+
+    def __init__(
+        self,
+        user_repo: UserRepository,
+        token_repo: TokenRepository,
+    ):
+        self.user_repo = user_repo
+        self.token_repo = token_repo
+        self.settings = get_settings()
+
+    async def register(self, email: str, password: str) -> dict:
+        """
+        Register a new user.
+        Returns user_id on success.
+        Raises EmailTakenError if email already exists.
+        """
+        password_hashed = hash_password(password)
+        try:
+            user = await self.user_repo.create(
+                email=email, password_hash=password_hashed
+            )
+        except IntegrityError:
+            raise EmailTakenError()
+
+        return {"id": user.id, "email": user.email, "created_at": user.created_at}
+
+    async def login(self, email: str, password: str) -> TokenResponse:
+        """
+        Authenticate user and return JWT tokens.
+        Raises UnauthorizedError on invalid credentials.
+        """
+        user = await self.user_repo.get_by_email(email)
+        if not user or not verify_password(password, user.password_hash):
+            raise UnauthorizedError("Invalid email or password.")
+
+        # Generate tokens
+        access_token = create_access_token(user.id, user.email)
+        raw_refresh, refresh_hash = create_refresh_token(user.id)
+
+        # Store refresh token hash in DB
+        await self.token_repo.create(
+            user_id=user.id, token_hash=refresh_hash
+        )
+
+        return TokenResponse(
+            access_token=access_token,
+            refresh_token=raw_refresh,
+            expires_in=self.settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        )
+
+    async def refresh_tokens(self, raw_refresh_token: str) -> TokenResponse:
+        """
+        Rotate tokens: validate old refresh token, issue new pair,
+        revoke old refresh token.
+        """
+        token_hash = hash_refresh_token(raw_refresh_token)
+        token_record = await self.token_repo.get_by_hash(token_hash)
+
+        if not token_record:
+            raise UnauthorizedError("Invalid or expired refresh token.")
+
+        # Fetch user
+        user = await self.user_repo.get_by_id(token_record.user_id)
+        if not user:
+            raise UnauthorizedError("User not found.")
+
+        # Revoke old refresh token
+        await self.token_repo.revoke(token_record)
+
+        # Issue new token pair
+        access_token = create_access_token(user.id, user.email)
+        raw_new_refresh, new_refresh_hash = create_refresh_token(user.id)
+
+        await self.token_repo.create(
+            user_id=user.id, token_hash=new_refresh_hash
+        )
+
+        return TokenResponse(
+            access_token=access_token,
+            refresh_token=raw_new_refresh,
+            expires_in=self.settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        )
+```
+
+### 6.5 `app/services/url_service.py`
+
+```python
+from uuid import UUID
+from typing import Optional
+from datetime import datetime, timedelta, timezone
+from sqlalchemy.ext.asyncio import AsyncSession
+from app.repositories.url_repository import URLRepository
+from app.services.shortcode_generator import ShortCodeGenerator
+from app.services.url_validator import URLValidator
+from app.core.redis import CacheManager
+from app.core.exceptions import (
+    InvalidURLError, InvalidAliasError,
+    AliasTakenError, URLNotFoundError, ForbiddenError,
+)
+from app.schemas.url import URLResponse, URLListResponse
+from app.config import get_settings
+
+
+class URLService:
+    """Business logic for URL shortening operations."""
+
+    def __init__(
+        self,
+        url_repo: URLRepository,
+        shortcode_gen: ShortCodeGenerator,
+        url_validator: URLValidator,
+        cache: CacheManager,
+        db: AsyncSession,
+    ):
+        self.url_repo = url_repo
+        self.shortcode_gen = shortcode_gen
+        self.url_validator = url_validator
+        self.cache = cache
+        self.db = db
+        self.settings = get_settings()
+
+    async def create_short_url(
+        self,
+        original_url: str,
+        user_id: UUID,
+        custom_alias: Optional[str] = None,
+        expires_in_hours: Optional[int] = None,
+    ) -> URLResponse:
+        """
+        Create a new short URL.
+
+        Flow:
+        1. Validate the URL
+        2. Check for duplicates (idempotent)
+        3. Generate or validate short code
+        4. Persist to DB
+        5. Cache in Redis
+        """
+        # 1. Validate URL
+        is_valid, error_msg = self.url_validator.validate(original_url)
+        if not is_valid:
+            raise InvalidURLError(message=error_msg)
+
+        # 2. Check for duplicate (same user + same URL)
+        existing = await self.url_repo.get_by_original_url_and_user(
+            original_url, user_id
+        )
+        if existing and not custom_alias:
+            return self._to_response(existing)
+
+        # 3. Generate short code
+        if custom_alias:
+            # Check uniqueness of custom alias
+            if await self.url_repo.check_short_code_exists(custom_alias):
+                raise AliasTakenError(custom_alias)
+            short_code = custom_alias
+            is_custom = True
+        else:
+            short_code = await self._generate_unique_code()
+            is_custom = False
+
+        # 4. Calculate expiration
+        expires_at = None
+        if expires_in_hours:
+            expires_at = datetime.now(timezone.utc) + timedelta(
+                hours=expires_in_hours
+            )
+
+        # 5. Persist
+        url = await self.url_repo.create(
+            short_code=short_code,
+            original_url=original_url,
+            user_id=user_id,
+            is_custom_alias=is_custom,
+            expires_at=expires_at,
+        )
+
+        # 6. Cache
+        await self.cache.set_url(
+            short_code,
+            original_url,
+            expires_at.isoformat() if expires_at else None,
+        )
+
+        return self._to_response(url)
+
+    async def get_url_info(
+        self, short_code: str, user_id: UUID
+    ) -> URLResponse:
+        """Get URL metadata. Only the owner can view."""
+        url = await self.url_repo.get_by_short_code(short_code)
+        if not url:
+            raise URLNotFoundError(short_code)
+        if url.user_id != user_id:
+            raise ForbiddenError()
+        return self._to_response(url)
+
+    async def list_user_urls(
+        self, user_id: UUID, page: int, page_size: int
+    ) -> URLListResponse:
+        """Paginated list of user's URLs."""
+        offset = (page - 1) * page_size
+        urls, total = await self.url_repo.list_by_user(user_id, offset, page_size)
+
+        total_pages = (total + page_size - 1) // page_size  # ceil division
+
+        return URLListResponse(
+            items=[self._to_response(u) for u in urls],
+            total=total,
+            page=page,
+            page_size=page_size,
+            total_pages=total_pages,
+        )
+
+    async def delete_url(self, short_code: str, user_id: UUID) -> None:
+        """Soft-delete a URL. Only the owner can delete."""
+        url = await self.url_repo.get_by_short_code(short_code)
+        if not url:
+            raise URLNotFoundError(short_code)
+        if url.user_id != user_id:
+            raise ForbiddenError()
+
+        await self.url_repo.soft_delete(url)
+        await self.cache.delete_url(short_code)
+
+    async def _generate_unique_code(self) -> str:
+        """Generate a unique short code using DB sequence + Base62 + shuffle."""
+        # Get next sequence value from PostgreSQL
+        result = await self.db.execute(
+            "SELECT nextval('short_code_seq')"
+        )
+        sequence_val = result.scalar_one()
+        return self.shortcode_gen.generate(sequence_val)
+
+    def _to_response(self, url) -> URLResponse:
+        """Convert ORM model to response schema."""
+        return URLResponse(
+            id=url.id,
+            short_code=url.short_code,
+            short_url=f"{self.settings.BASE_URL}/{url.short_code}",
+            original_url=url.original_url,
+            is_custom_alias=url.is_custom_alias,
+            is_active=url.is_active,
+            click_count=url.click_count,
+            expires_at=url.expires_at,
+            created_at=url.created_at,
+        )
+```
+
+### 6.6 `app/services/redirect_service.py`
+
+```python
+from datetime import datetime, timezone
+from typing import Optional
+import logging
+from app.repositories.url_repository import URLRepository
+from app.core.redis import CacheManager
+from app.core.exceptions import URLNotFoundError, URLExpiredError
+
+logger = logging.getLogger(__name__)
+
+
+class RedirectService:
+    """
+    Business logic for the redirect hot path.
+    Optimized for minimal latency: Redis first, PostgreSQL fallback.
+    """
+
+    def __init__(self, url_repo: URLRepository, cache: CacheManager):
+        self.url_repo = url_repo
+        self.cache = cache
+
+    async def resolve(self, short_code: str) -> str:
+        """
+        Resolve a short code to the original URL.
+
+        Flow:
+        1. Check Redis cache
+        2. On miss, query PostgreSQL
+        3. Validate not expired
+        4. Increment click count (fire-and-forget)
+        5. Return original URL
+
+        Raises:
+            URLNotFoundError: Short code doesn't exist
+            URLExpiredError: URL has expired
+        """
+        # 1. Cache lookup
+        cached = await self.cache.get_url(short_code)
+        if cached:
+            # Check expiration from cached data
+            expires_at_str = cached.get("expires_at")
+            if expires_at_str:
+                expires_at = datetime.fromisoformat(expires_at_str)
+                if expires_at < datetime.now(timezone.utc):
+                    await self.cache.delete_url(short_code)
+                    raise URLExpiredError(short_code)
+            return cached["original_url"]
+
+        # 2. Database lookup
+        url = await self.url_repo.get_by_short_code(short_code)
+        if not url:
+            raise URLNotFoundError(short_code)
+
+        # 3. Check expiration
+        if url.expires_at and url.expires_at < datetime.now(timezone.utc):
+            raise URLExpiredError(short_code)
+
+        # 4. Populate cache
+        await self.cache.set_url(
+            short_code,
+            url.original_url,
+            url.expires_at.isoformat() if url.expires_at else None,
+        )
+
+        return url.original_url
+
+    async def record_click(self, short_code: str) -> None:
+        """
+        Increment click count. Called asynchronously after redirect.
+        Failures are logged but don't affect the redirect.
+        """
+        try:
+            await self.url_repo.increment_click_count(short_code)
+        except Exception as e:
+            logger.error(
+                f"Failed to increment click count for {short_code}: {e}"
+            )
+```
+
+---
+
+## 7. API Layer (Routers)
+
+### 7.1 `app/api/deps.py` — Shared Dependencies
+
+```python
+from fastapi import Depends, Header
+from sqlalchemy.ext.asyncio import AsyncSession
+from typing import Optional
+from uuid import UUID
+import redis.asyncio as aioredis
+
+from app.core.database import get_db
+from app.core.redis import get_redis, CacheManager
+from app.core.security import decode_access_token
+from app.core.exceptions import UnauthorizedError, TokenExpiredError
+from app.repositories.user_repository import UserRepository
+from app.repositories.url_repository import URLRepository
+from app.repositories.token_repository import TokenRepository
+from app.services.auth_service import AuthService
+from app.services.url_service import URLService
+from app.services.redirect_service import RedirectService
+from app.services.shortcode_generator import ShortCodeGenerator
+from app.services.url_validator import URLValidator
+
+
+# ── Repository Dependencies ─────────────────────────
+
+def get_user_repo(db: AsyncSession = Depends(get_db)) -> UserRepository:
+    return UserRepository(db)
+
+def get_url_repo(db: AsyncSession = Depends(get_db)) -> URLRepository:
+    return URLRepository(db)
+
+def get_token_repo(db: AsyncSession = Depends(get_db)) -> TokenRepository:
+    return TokenRepository(db)
+
+def get_cache_manager(redis: aioredis.Redis = Depends(get_redis)) -> CacheManager:
+    return CacheManager(redis)
+
+
+# ── Service Dependencies ────────────────────────────
+
+def get_auth_service(
+    user_repo: UserRepository = Depends(get_user_repo),
+    token_repo: TokenRepository = Depends(get_token_repo),
+) -> AuthService:
+    return AuthService(user_repo, token_repo)
+
+def get_url_service(
+    url_repo: URLRepository = Depends(get_url_repo),
+    cache: CacheManager = Depends(get_cache_manager),
+    db: AsyncSession = Depends(get_db),
+) -> URLService:
+    return URLService(
+        url_repo=url_repo,
+        shortcode_gen=ShortCodeGenerator(),
+        url_validator=URLValidator(),
+        cache=cache,
+        db=db,
+    )
+
+def get_redirect_service(
+    url_repo: URLRepository = Depends(get_url_repo),
+    cache: CacheManager = Depends(get_cache_manager),
+) -> RedirectService:
+    return RedirectService(url_repo, cache)
+
+
+# ── Auth Dependencies ───────────────────────────────
+
+async def get_current_user(
+    authorization: Optional[str] = Header(None),
+    user_repo: UserRepository = Depends(get_user_repo),
+) -> dict:
+    """
+    Extract and validate JWT from Authorization header.
+    Returns user dict with id and email.
+    """
+    if not authorization or not authorization.startswith("Bearer "):
+        raise UnauthorizedError()
+
+    token = authorization.split(" ", 1)[1]
+    payload = decode_access_token(token)
+
+    if payload is None:
+        raise TokenExpiredError()
+
+    user_id = UUID(payload["sub"])
+    user = await user_repo.get_by_id(user_id)
+    if not user:
+        raise UnauthorizedError("User not found.")
+
+    return {"id": user.id, "email": user.email}
+```
+
+### 7.2 `app/api/auth_router.py`
+
+```python
+from fastapi import APIRouter, Depends, status
+from app.schemas.auth import (
+    RegisterRequest, LoginRequest, RefreshRequest,
+    TokenResponse, UserResponse,
+)
+from app.services.auth_service import AuthService
+from app.api.deps import get_auth_service
+
+router = APIRouter(prefix="/api/auth", tags=["Authentication"])
+
+
+@router.post(
+    "/register",
+    response_model=UserResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Register a new user",
+    description="Create a new user account with email and password.",
+)
+async def register(
+    request: RegisterRequest,
+    auth_service: AuthService = Depends(get_auth_service),
+):
+    result = await auth_service.register(
+        email=request.email, password=request.password
+    )
+    return result
+
+
+@router.post(
+    "/login",
+    response_model=TokenResponse,
+    summary="Login and get JWT tokens",
+    description="Authenticate with email/password and receive access + refresh tokens.",
+)
+async def login(
+    request: LoginRequest,
+    auth_service: AuthService = Depends(get_auth_service),
+):
+    return await auth_service.login(
+        email=request.email, password=request.password
+    )
+
+
+@router.post(
+    "/refresh",
+    response_model=TokenResponse,
+    summary="Refresh access token",
+    description="Exchange a valid refresh token for a new access + refresh token pair.",
+)
+async def refresh(
+    request: RefreshRequest,
+    auth_service: AuthService = Depends(get_auth_service),
+):
+    return await auth_service.refresh_tokens(
+        raw_refresh_token=request.refresh_token
+    )
+```
+
+### 7.3 `app/api/url_router.py`
+
+```python
+from fastapi import APIRouter, Depends, Query, status
+from uuid import UUID
+from app.schemas.url import CreateURLRequest, URLResponse, URLListResponse
+from app.services.url_service import URLService
+from app.api.deps import get_url_service, get_current_user
+
+router = APIRouter(prefix="/api", tags=["URLs"])
+
+
+@router.post(
+    "/shorten",
+    response_model=URLResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a short URL",
+    description="Shorten a long URL. Optionally provide a custom alias and/or expiration.",
+)
+async def create_short_url(
+    request: CreateURLRequest,
+    current_user: dict = Depends(get_current_user),
+    url_service: URLService = Depends(get_url_service),
+):
+    return await url_service.create_short_url(
+        original_url=request.url,
+        user_id=current_user["id"],
+        custom_alias=request.custom_alias,
+        expires_in_hours=request.expires_in_hours,
+    )
+
+
+@router.get(
+    "/urls/{short_code}",
+    response_model=URLResponse,
+    summary="Get URL metadata",
+    description="Retrieve metadata for a specific short URL (owner only).",
+)
+async def get_url_info(
+    short_code: str,
+    current_user: dict = Depends(get_current_user),
+    url_service: URLService = Depends(get_url_service),
+):
+    return await url_service.get_url_info(short_code, current_user["id"])
+
+
+@router.get(
+    "/urls",
+    response_model=URLListResponse,
+    summary="List user's URLs",
+    description="Paginated list of all URLs created by the authenticated user.",
+)
+async def list_urls(
+    page: int = Query(1, ge=1, description="Page number"),
+    page_size: int = Query(20, ge=1, le=100, description="Items per page"),
+    current_user: dict = Depends(get_current_user),
+    url_service: URLService = Depends(get_url_service),
+):
+    return await url_service.list_user_urls(
+        user_id=current_user["id"],
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.delete(
+    "/urls/{short_code}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete a short URL",
+    description="Soft-delete a short URL (owner only). The short code cannot be reused.",
+)
+async def delete_url(
+    short_code: str,
+    current_user: dict = Depends(get_current_user),
+    url_service: URLService = Depends(get_url_service),
+):
+    await url_service.delete_url(short_code, current_user["id"])
+```
+
+### 7.4 `app/api/redirect_router.py`
+
+```python
+from fastapi import APIRouter, Depends, BackgroundTasks
+from fastapi.responses import RedirectResponse
+from app.services.redirect_service import RedirectService
+from app.api.deps import get_redirect_service
+
+router = APIRouter(tags=["Redirect"])
+
+
+@router.get(
+    "/{short_code}",
+    summary="Redirect to original URL",
+    description="Resolves a short code and redirects (302) to the original URL.",
+    response_class=RedirectResponse,
+    status_code=302,
+)
+async def redirect_to_url(
+    short_code: str,
+    background_tasks: BackgroundTasks,
+    redirect_service: RedirectService = Depends(get_redirect_service),
+):
+    original_url = await redirect_service.resolve(short_code)
+
+    # Increment click count in background (fire-and-forget)
+    background_tasks.add_task(redirect_service.record_click, short_code)
+
+    return RedirectResponse(url=original_url, status_code=302)
+```
+
+### 7.5 `app/api/health_router.py`
+
+```python
+import time
+from fastapi import APIRouter, Depends
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import text
+from app.core.database import get_db
+from app.core.redis import CacheManager
+from app.api.deps import get_cache_manager
+from app.schemas.common import HealthCheckResponse
+from app.config import get_settings
+
+router = APIRouter(tags=["Health"])
+
+# Track app start time
+_start_time = time.monotonic()
+
+
+@router.get(
+    "/health",
+    response_model=HealthCheckResponse,
+    summary="Health check",
+    description="Returns service health status including DB and cache connectivity.",
+)
+async def health_check(
+    db: AsyncSession = Depends(get_db),
+    cache: CacheManager = Depends(get_cache_manager),
+):
+    settings = get_settings()
+    checks = {}
+
+    # PostgreSQL health
+    try:
+        start = time.monotonic()
+        await db.execute(text("SELECT 1"))
+        pg_latency = round((time.monotonic() - start) * 1000, 2)
+        checks["postgresql"] = {"status": "up", "latency_ms": pg_latency}
+    except Exception:
+        checks["postgresql"] = {"status": "down", "latency_ms": 0.0}
+
+    # Redis health
+    redis_ok, redis_latency = await cache.health_check()
+    checks["redis"] = {
+        "status": "up" if redis_ok else "down",
+        "latency_ms": redis_latency,
+    }
+
+    # Aggregate status
+    all_up = all(c["status"] == "up" for c in checks.values())
+    any_up = any(c["status"] == "up" for c in checks.values())
+
+    if all_up:
+        status = "healthy"
+    elif any_up:
+        status = "degraded"
+    else:
+        status = "unhealthy"
+
+    return HealthCheckResponse(
+        status=status,
+        uptime_seconds=round(time.monotonic() - _start_time, 2),
+        version=settings.APP_VERSION,
+        checks=checks,
+    )
+```
+
+---
+
+## 8. Application Entry Point
+
+### 8.1 `app/main.py`
+
+```python
+import logging
+from contextlib import asynccontextmanager
+from fastapi import FastAPI
+from app.config import get_settings
+from app.core.database import init_db, close_db
+from app.core.redis import init_redis, close_redis
+from app.core.middleware import (
+    CorrelationIdMiddleware,
+    app_exception_handler,
+    generic_exception_handler,
+)
+from app.core.exceptions import AppException
+from app.api import auth_router, url_router, redirect_router, health_router
+
+# Configure structured logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='{"time":"%(asctime)s","level":"%(levelname)s","logger":"%(name)s","message":"%(message)s"}',
+)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Application lifecycle: startup and shutdown events."""
+    # Startup
+    await init_db()
+    await init_redis()
+    logging.info("Application started")
+    yield
+    # Shutdown
+    await close_redis()
+    await close_db()
+    logging.info("Application stopped")
+
+
+def create_app() -> FastAPI:
+    """Application factory."""
+    settings = get_settings()
+
+    app = FastAPI(
+        title=settings.APP_NAME,
+        version=settings.APP_VERSION,
+        description="A production-grade URL shortener service with JWT auth, "
+                    "caching, and analytics.",
+        docs_url="/docs",
+        redoc_url="/redoc",
+        lifespan=lifespan,
+    )
+
+    # ── Middleware ────────────────────────────────────
+    app.add_middleware(CorrelationIdMiddleware)
+
+    # ── Exception Handlers ───────────────────────────
+    app.add_exception_handler(AppException, app_exception_handler)
+    app.add_exception_handler(Exception, generic_exception_handler)
+
+    # ── Routers ──────────────────────────────────────
+    # Order matters: specific routes before catch-all redirect
+    app.include_router(health_router.router)
+    app.include_router(auth_router.router)
+    app.include_router(url_router.router)
+    app.include_router(redirect_router.router)  # Last: /{shortCode} is catch-all
+
+    return app
+
+
+app = create_app()
+```
+
+---
+
+## 9. Database Migrations (Alembic)
+
+### 9.1 Initial Migration — `alembic/versions/001_initial_schema.py`
+
+```python
+"""Initial schema: users, urls, refresh_tokens tables + short_code sequence."""
+
+from alembic import op
+import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import UUID
+
+revision = "001_initial"
+down_revision = None
+
+
+def upgrade() -> None:
+    # ── Short code sequence ──────────────────────────
+    op.execute("CREATE SEQUENCE IF NOT EXISTS short_code_seq START 100000")
+
+    # ── Users table ──────────────────────────────────
+    op.create_table(
+        "users",
+        sa.Column("id", UUID(as_uuid=True), primary_key=True,
+                  server_default=sa.text("gen_random_uuid()")),
+        sa.Column("email", sa.String(255), unique=True, nullable=False),
+        sa.Column("password_hash", sa.String(255), nullable=False),
+        sa.Column("is_active", sa.Boolean(), nullable=False,
+                  server_default=sa.text("true")),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False,
+                  server_default=sa.text("now()")),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False,
+                  server_default=sa.text("now()")),
+    )
+    op.create_index("ix_users_email", "users", ["email"], unique=True)
+
+    # ── URLs table ───────────────────────────────────
+    op.create_table(
+        "urls",
+        sa.Column("id", UUID(as_uuid=True), primary_key=True,
+                  server_default=sa.text("gen_random_uuid()")),
+        sa.Column("short_code", sa.String(30), unique=True, nullable=False),
+        sa.Column("original_url", sa.Text(), nullable=False),
+        sa.Column("user_id", UUID(as_uuid=True),
+                  sa.ForeignKey("users.id"), nullable=False),
+        sa.Column("is_custom_alias", sa.Boolean(), nullable=False,
+                  server_default=sa.text("false")),
+        sa.Column("is_active", sa.Boolean(), nullable=False,
+                  server_default=sa.text("true")),
+        sa.Column("click_count", sa.BigInteger(), nullable=False,
+                  server_default=sa.text("0")),
+        sa.Column("expires_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False,
+                  server_default=sa.text("now()")),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False,
+                  server_default=sa.text("now()")),
+        sa.Column("deleted_at", sa.DateTime(timezone=True), nullable=True),
+    )
+    op.create_index("ix_urls_short_code", "urls", ["short_code"], unique=True)
+    op.create_index("ix_urls_user_id", "urls", ["user_id"])
+    op.create_index(
+        "ix_urls_original_url_user_id", "urls", ["original_url", "user_id"]
+    )
+    op.create_index(
+        "ix_urls_expires_at_active", "urls", ["expires_at"],
+        postgresql_where=sa.text("is_active = true"),
+    )
+
+    # ── Refresh tokens table ─────────────────────────
+    op.create_table(
+        "refresh_tokens",
+        sa.Column("id", UUID(as_uuid=True), primary_key=True,
+                  server_default=sa.text("gen_random_uuid()")),
+        sa.Column("user_id", UUID(as_uuid=True),
+                  sa.ForeignKey("users.id"), nullable=False),
+        sa.Column("token_hash", sa.String(64), unique=True, nullable=False),
+        sa.Column("is_revoked", sa.Boolean(), nullable=False,
+                  server_default=sa.text("false")),
+        sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False,
+                  server_default=sa.text("now()")),
+    )
+    op.create_index(
+        "ix_refresh_tokens_token_hash", "refresh_tokens",
+        ["token_hash"], unique=True
+    )
+    op.create_index(
+        "ix_refresh_tokens_user_id", "refresh_tokens", ["user_id"]
+    )
+
+
+def downgrade() -> None:
+    op.drop_table("refresh_tokens")
+    op.drop_table("urls")
+    op.drop_table("users")
+    op.execute("DROP SEQUENCE IF EXISTS short_code_seq")
+```
+
+---
+
+## 10. Rate Limiting Middleware
+
+### 10.1 `app/api/rate_limiter.py`
+
+```python
+from fastapi import Request, Depends
+from app.core.redis import CacheManager
+from app.api.deps import get_cache_manager
+from app.core.exceptions import RateLimitError
+from app.config import get_settings
+
+
+class RateLimiter:
+    """
+    Rate limiter dependency for FastAPI endpoints.
+    Uses Redis sliding window counter.
+    """
+
+    def __init__(self, requests_per_minute: int):
+        self.limit = requests_per_minute
+
+    async def __call__(
+        self,
+        request: Request,
+        cache: CacheManager = Depends(get_cache_manager),
+    ):
+        settings = get_settings()
+
+        # Identify the caller
+        user = getattr(request.state, "user", None)
+        if user:
+            identifier = f"user:{user['id']}"
+        else:
+            identifier = f"ip:{request.client.host}"
+
+        # Build rate limit key
+        endpoint = request.url.path
+        key = f"rate:{identifier}:{endpoint}"
+
+        is_allowed, remaining = await cache.check_rate_limit(
+            key, self.limit, settings.RATE_LIMIT_WINDOW_SECONDS
+        )
+
+        # Set rate limit headers
+        request.state.rate_limit_limit = self.limit
+        request.state.rate_limit_remaining = remaining
+
+        if not is_allowed:
+            raise RateLimitError(
+                retry_after=settings.RATE_LIMIT_WINDOW_SECONDS
+            )
+
+
+# Pre-configured rate limiters for different endpoints
+shorten_rate_limit = RateLimiter(requests_per_minute=100)
+redirect_rate_limit = RateLimiter(requests_per_minute=500)
+auth_rate_limit = RateLimiter(requests_per_minute=10)
+```
+
+---
+
+## 11. Testing Strategy
+
+### 11.1 Test Configuration — `tests/conftest.py`
+
+```python
+import pytest
+import asyncio
+from httpx import AsyncClient, ASGITransport
+from sqlalchemy.ext.asyncio import (
+    create_async_engine, AsyncSession, async_sessionmaker
+)
+from app.main import create_app
+from app.core.database import Base, get_db
+from app.core.redis import get_redis
+from app.config import get_settings, Settings
+from unittest.mock import AsyncMock
+from fakeredis.aioredis import FakeRedis
+
+
+# ── Test settings override ───────────────────────────
+def get_test_settings() -> Settings:
+    return Settings(
+        DATABASE_URL="postgresql+asyncpg://test:test@localhost:5432/urlshortener_test",
+        REDIS_URL="redis://localhost:6379/1",
+        JWT_SECRET_KEY="test-secret-key",
+        SHORTCODE_HMAC_SECRET="test-shortcode-secret",
+        BCRYPT_ROUNDS=4,  # Faster for tests
+        DEBUG=True,
+    )
+
+
+# ── Database fixtures ────────────────────────────────
+@pytest.fixture(scope="session")
+def event_loop():
+    loop = asyncio.new_event_loop()
+    yield loop
+    loop.close()
+
+
+@pytest.fixture(scope="session")
+async def test_engine():
+    settings = get_test_settings()
+    engine = create_async_engine(settings.DATABASE_URL)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield engine
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+    await engine.dispose()
+
+
+@pytest.fixture
+async def db_session(test_engine):
+    session_factory = async_sessionmaker(
+        test_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    async with session_factory() as session:
+        yield session
+        await session.rollback()
+
+
+# ── Redis fixture (fake) ─────────────────────────────
+@pytest.fixture
+async def fake_redis():
+    redis = FakeRedis()
+    yield redis
+    await redis.flushall()
+
+
+# ── App & client fixture ─────────────────────────────
+@pytest.fixture
+async def client(db_session, fake_redis):
+    app = create_app()
+
+    # Override dependencies
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[get_redis] = lambda: fake_redis
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        yield ac
+
+
+# ── Auth helper ──────────────────────────────────────
+@pytest.fixture
+async def auth_headers(client):
+    """Register a user and return auth headers."""
+    # Register
+    await client.post("/api/auth/register", json={
+        "email": "test@example.com",
+        "password": "TestPass123!",
+    })
+    # Login
+    response = await client.post("/api/auth/login", json={
+        "email": "test@example.com",
+        "password": "TestPass123!",
+    })
+    token = response.json()["access_token"]
+    return {"Authorization": f"Bearer {token}"}
+```
+
+### 11.2 Test Coverage Plan
+
+| Test File | Layer | What's Tested |
+|-----------|-------|---------------|
+| `tests/unit/test_base62.py` | Utility | Base62 encode/decode correctness, edge cases |
+| `tests/unit/test_shortcode_generator.py` | Service | Hybrid generation: determinism, uniqueness, length |
+| `tests/unit/test_url_validator.py` | Service | URL validation: schemes, private IPs, malicious patterns |
+| `tests/unit/test_auth_service.py` | Service | Register, login, refresh: happy path + error cases |
+| `tests/unit/test_url_service.py` | Service | Create, get, list, delete: business logic with mocked repos |
+| `tests/integration/test_auth_api.py` | API | Full register → login → refresh → use token flow |
+| `tests/integration/test_url_api.py` | API | CRUD operations through HTTP endpoints |
+| `tests/integration/test_redirect_api.py` | API | Redirect, expiration, 404/410 handling |
+| `tests/integration/test_health_api.py` | API | Health endpoint with healthy/degraded states |
+
+### 11.3 Example Unit Test — `tests/unit/test_base62.py`
+
+```python
+import pytest
+from app.utils.base62 import base62_encode, base62_decode
+
+
+class TestBase62Encode:
+    def test_encode_zero(self):
+        assert base62_encode(0) == "0"
+
+    def test_encode_small_numbers(self):
+        assert base62_encode(1) == "1"
+        assert base62_encode(61) == "Z"
+        assert base62_encode(62) == "10"
+
+    def test_encode_large_number(self):
+        result = base62_encode(100000)
+        assert isinstance(result, str)
+        assert all(c in "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ" for c in result)
+
+    def test_encode_negative_raises(self):
+        with pytest.raises(ValueError):
+            base62_encode(-1)
+
+    def test_roundtrip(self):
+        """Encode then decode should return original value."""
+        for num in [0, 1, 62, 1000, 100000, 999999999]:
+            assert base62_decode(base62_encode(num)) == num
+```
+
+### 11.4 Example Integration Test — `tests/integration/test_auth_api.py`
+
+```python
+import pytest
+from httpx import AsyncClient
+
+
+class TestAuthRegister:
+    async def test_register_success(self, client: AsyncClient):
+        response = await client.post("/api/auth/register", json={
+            "email": "new@example.com",
+            "password": "StrongPass1!",
+        })
+        assert response.status_code == 201
+        data = response.json()
+        assert data["email"] == "new@example.com"
+        assert "id" in data
+
+    async def test_register_duplicate_email(self, client: AsyncClient):
+        payload = {"email": "dup@example.com", "password": "StrongPass1!"}
+        await client.post("/api/auth/register", json=payload)
+        response = await client.post("/api/auth/register", json=payload)
+        assert response.status_code == 409
+        assert response.json()["error"]["code"] == "EMAIL_TAKEN"
+
+    async def test_register_weak_password(self, client: AsyncClient):
+        response = await client.post("/api/auth/register", json={
+            "email": "weak@example.com",
+            "password": "weak",
+        })
+        assert response.status_code == 422  # Pydantic validation
+
+
+class TestAuthLogin:
+    async def test_login_success(self, client: AsyncClient):
+        # Register first
+        await client.post("/api/auth/register", json={
+            "email": "login@example.com",
+            "password": "StrongPass1!",
+        })
+        # Login
+        response = await client.post("/api/auth/login", json={
+            "email": "login@example.com",
+            "password": "StrongPass1!",
+        })
+        assert response.status_code == 200
+        data = response.json()
+        assert "access_token" in data
+        assert "refresh_token" in data
+        assert data["token_type"] == "bearer"
+
+    async def test_login_invalid_credentials(self, client: AsyncClient):
+        response = await client.post("/api/auth/login", json={
+            "email": "nobody@example.com",
+            "password": "WrongPass1!",
+        })
+        assert response.status_code == 401
+
+
+class TestAuthRefresh:
+    async def test_refresh_rotates_tokens(self, client: AsyncClient):
+        # Register + Login
+        await client.post("/api/auth/register", json={
+            "email": "refresh@example.com",
+            "password": "StrongPass1!",
+        })
+        login_resp = await client.post("/api/auth/login", json={
+            "email": "refresh@example.com",
+            "password": "StrongPass1!",
+        })
+        old_refresh = login_resp.json()["refresh_token"]
+
+        # Refresh
+        refresh_resp = await client.post("/api/auth/refresh", json={
+            "refresh_token": old_refresh,
+        })
+        assert refresh_resp.status_code == 200
+        new_data = refresh_resp.json()
+        assert new_data["refresh_token"] != old_refresh  # Rotated
+
+        # Old refresh token should be revoked
+        reuse_resp = await client.post("/api/auth/refresh", json={
+            "refresh_token": old_refresh,
+        })
+        assert reuse_resp.status_code == 401
+```
+
+---
+
+## 12. Docker Configuration
+
+### 12.1 `Dockerfile`
+
+```dockerfile
+# ── Stage 1: Builder ─────────────────────────────────
+FROM python:3.11-slim AS builder
+
+WORKDIR /app
+
+# Install build dependencies
+RUN pip install --no-cache-dir --upgrade pip
+
+COPY pyproject.toml ./
+RUN pip install --no-cache-dir --prefix=/install .
+
+# ── Stage 2: Runtime ─────────────────────────────────
+FROM python:3.11-slim
+
+WORKDIR /app
+
+# Copy installed packages from builder
+COPY --from=builder /install /usr/local
+
+# Copy application code
+COPY . .
+
+# Create non-root user
+RUN useradd --create-home appuser
+USER appuser
+
+EXPOSE 8000
+
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+```
+
+### 12.2 `docker-compose.yml`
+
+```yaml
+version: "3.9"
+
+services:
+  app:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: "postgresql+asyncpg://urlshortener:urlshortener@postgres:5432/urlshortener"
+      REDIS_URL: "redis://redis:6379/0"
+      JWT_SECRET_KEY: "${JWT_SECRET_KEY:-dev-secret-change-in-production}"
+      SHORTCODE_HMAC_SECRET: "${SHORTCODE_HMAC_SECRET:-dev-hmac-secret}"
+      BASE_URL: "http://localhost:8000"
+      DEBUG: "true"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: urlshortener
+      POSTGRES_USER: urlshortener
+      POSTGRES_PASSWORD: urlshortener
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U urlshortener -d urlshortener"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  postgres_data:
+  redis_data:
+```
+
+### 12.3 `pyproject.toml`
+
+```toml
+[project]
+name = "url-shortener"
+version = "1.0.0"
+description = "AI-Assisted URL Shortener Service"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "sqlalchemy[asyncio]>=2.0.0",
+    "asyncpg>=0.30.0",
+    "alembic>=1.14.0",
+    "pydantic[email]>=2.0.0",
+    "pydantic-settings>=2.0.0",
+    "redis>=5.0.0",
+    "pyjwt>=2.9.0",
+    "bcrypt>=4.2.0",
+    "httpx>=0.27.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+    "httpx>=0.27.0",
+    "fakeredis[aioredis]>=2.25.0",
+    "ruff>=0.8.0",
+    "mypy>=1.13.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "W", "UP"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+plugins = ["pydantic.mypy"]
+```
+
+---
+
+## 13. Environment Configuration
+
+### 13.1 `.env.example`
+
+```env
+# ── Application ──────────────────────────────────────
+APP_NAME=URL Shortener
+APP_VERSION=1.0.0
+DEBUG=true
+BASE_URL=http://localhost:8000
+
+# ── PostgreSQL ───────────────────────────────────────
+DATABASE_URL=postgresql+asyncpg://urlshortener:urlshortener@localhost:5432/urlshortener
+DB_POOL_SIZE=20
+DB_MAX_OVERFLOW=10
+
+# ── Redis ────────────────────────────────────────────
+REDIS_URL=redis://localhost:6379/0
+REDIS_URL_CACHE_TTL=3600
+
+# ── JWT ──────────────────────────────────────────────
+JWT_SECRET_KEY=your-secret-key-change-in-production
+ACCESS_TOKEN_EXPIRE_MINUTES=15
+REFRESH_TOKEN_EXPIRE_DAYS=7
+
+# ── Password ─────────────────────────────────────────
+BCRYPT_ROUNDS=12
+
+# ── URL Shortening ───────────────────────────────────
+SHORT_CODE_LENGTH=7
+SHORTCODE_HMAC_SECRET=your-hmac-secret-change-in-production
+VALIDATE_URL_REACHABILITY=false
+
+# ── Rate Limiting ────────────────────────────────────
+RATE_LIMIT_SHORTEN=100
+RATE_LIMIT_REDIRECT=500
+RATE_LIMIT_AUTH=10
+RATE_LIMIT_WINDOW_SECONDS=60
+```
+
+---
+
+## 14. Dependency Graph
+
+```mermaid
+graph TD
+    A["main.py<br/>(App Factory)"] --> B["Routers<br/>(auth, url, redirect, health)"]
+    B --> C["deps.py<br/>(Dependency Injection)"]
+    C --> D["Services<br/>(auth, url, redirect)"]
+    C --> E["Repositories<br/>(user, url, token)"]
+    D --> E
+    D --> F["ShortCodeGenerator"]
+    D --> G["URLValidator"]
+    D --> H["CacheManager"]
+    E --> I["SQLAlchemy Models<br/>(User, URL, RefreshToken)"]
+    I --> J["PostgreSQL"]
+    H --> K["Redis"]
+    F --> L["base62 utils"]
+    A --> M["Middleware<br/>(CorrelationId, ErrorHandler)"]
+    A --> N["Config<br/>(Pydantic Settings)"]
+
+    style A fill:#4CAF50,color:white
+    style B fill:#2196F3,color:white
+    style D fill:#FF9800,color:white
+    style E fill:#9C27B0,color:white
+    style J fill:#F44336,color:white
+    style K fill:#F44336,color:white
+```
+
+---
+
+## 15. Review Checklist
+
+> [!IMPORTANT]
+> Please review this Low-Level Design and confirm before we begin implementation.
+
+### Items to confirm:
+1. **Config structure** — All settings grouped correctly? Any missing config?
+2. **ORM models** — Column types, indexes, relationships look correct?
+3. **Pydantic schemas** — Request/response shapes match expectations?
+4. **Repository methods** — All needed queries covered?
+5. **Service logic** — Business flows correct? Edge cases handled?
+6. **Router structure** — Endpoint signatures and HTTP methods right?
+7. **Error codes** — Error taxonomy covers all scenarios?
+8. **Test strategy** — Sufficient coverage plan?
+9. **Docker setup** — Docker Compose configuration acceptable?
+10. **Dependency injection** — FastAPI DI wiring makes sense?

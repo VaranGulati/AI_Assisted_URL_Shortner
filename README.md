@@ -23,8 +23,18 @@ This service encompasses both Phase 1 (Greenfield build) and Phase 2 (Brownfield
 - **Click Analytics API**: Endpoint `GET /api/urls/{short_code}/analytics` computes aggregated statistics including daily traffic trends, top referrers, country distribution, device platforms, and browser metrics (owner-only access).
 - **Redis Analytics Caching**: Aggregated analytics queries are cached in Redis with a 5-minute TTL to reduce read loads on MongoDB.
 - **QR Code Streaming**: Endpoint `GET /api/urls/{short_code}/qr` generates and streams PNG QR Codes of shortened links.
-- **Link Groups collections**: Support grouping URLs into folders. Includes endpoints to create groups (`POST /api/groups`), list groups (`GET /api/groups`), assign URLs (`POST /api/urls/{short_code}/group`), and list paginated URLs inside a group (`GET /api/groups/{group_id}/urls`).
 - **Concurrent Request Race Condition Handler**: Rescues database UniqueConstraint violations on concurrent duplicate submissions by rolling back savepoints and returning existing codes idempotently.
+
+### [TRACE: ADDED] Ambiguous Scenario: Link Groups
+- **Problem Statement**: The requirement for "Link Groups" was ambiguous, leaving folder taxonomy, relationship schemas, and CRUD endpoints unspecified.
+- **Resolution & Assumptions**:
+  - **Ownership & Isolation**: Groups are user-specific collection folders. A user can only see, write to, and list their own folders.
+  - **Relational Schema**: Implemented a one-to-many relationship using a new PostgreSQL `groups` table and a nullable `group_id` foreign key column on the `urls` table (with `ondelete="SET NULL"` so deleting a folder does not delete the short links themselves).
+  - **Group Management API**:
+    - `POST /api/groups`: Create a new link group folder.
+    - `GET /api/groups`: List all groups owned by the authenticated user.
+    - `POST /api/urls/{short_code}/group`: Assign a shortened URL to a group folder (or remove it by passing `null`).
+    - `GET /api/groups/{group_id}/urls`: Retrieve paginated listings of shortened URLs associated with a specific group folder.
 
 ---
 
